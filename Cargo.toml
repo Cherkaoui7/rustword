@@ -1,0 +1,20 @@
+[package]
+name = "rustword"
+version = "0.1.0"
+edition = "2024"
+description = "A native rich-text word processor written in Rust"
+license = "MIT"
+
+[dependencies]
+arboard = "3.4"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+eframe = "0.31"
+rfd = "0.15"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+regex = "1"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

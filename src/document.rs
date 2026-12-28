@@ -1,0 +1,506 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum FontFamily {
+    SegoeUI,
+    Arial,
+    TimesNewRoman,
+    Georgia,
+    CourierNew,
+}
+
+impl FontFamily {
+    pub const ALL: [FontFamily; 5] = [
+        FontFamily::SegoeUI,
+        FontFamily::Arial,
+        FontFamily::TimesNewRoman,
+        FontFamily::Georgia,
+        FontFamily::CourierNew,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::SegoeUI => "Segoe UI",
+            Self::Arial => "Arial",
+            Self::TimesNewRoman => "Times New Roman",
+            Self::Georgia => "Georgia",
+            Self::CourierNew => "Courier New",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Self {
+        let lower = name.to_lowercase();
+        if lower.contains("arial") {
+            Self::Arial
+        } else if lower.contains("times") {
+            Self::TimesNewRoman
+        } else if lower.contains("georgia") {
+            Self::Georgia
+        } else if lower.contains("courier") || lower.contains("mono") {
+            Self::CourierNew
+        } else {
+            Self::SegoeUI
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+pub struct TextStyle {
+    pub font: FontFamily,
+    pub size: f32,
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub strikethrough: bool,
+    pub color: [u8; 3],
+    pub highlight: Option<[u8; 3]>,
+}
+
+impl Default for TextStyle {
+    fn default() -> Self {
+        Self {
+            font: FontFamily::SegoeUI,
+            size: 11.0,
+            bold: false,
+            italic: false,
+            underline: false,
+            strikethrough: false,
+            color: [34, 40, 49],
+            highlight: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum Align {
+    Left,
+    Center,
+    Right,
+    Justify,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum ListStyle {
+    None,
+    Bullet,
+    Numbered,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct StyledChar {
+    pub ch: char,
+    pub style: TextStyle,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Paragraph {
+    pub chars: Vec<StyledChar>,
+    pub align: Align,
+    pub list: ListStyle,
+    pub indent: u8,
+    pub line_spacing: f32,
+}
+
+impl Default for Paragraph {
+    fn default() -> Self {
+        Self {
+            chars: Vec::new(),
+            align: Align::Left,
+            list: ListStyle::None,
+            indent: 0,
+            line_spacing: 1.25,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Document {
+    pub paragraphs: Vec<Paragraph>,
+    #[serde(default)]
+    pub header: String,
+    #[serde(default)]
+    pub footer: String,
+    #[serde(default)]
+    pub page_numbers: bool,
+}
+
+impl Default for Document {
+    fn default() -> Self {
+        Self {
+            paragraphs: vec![Paragraph::default()],
+            header: String::new(),
+            footer: String::new(),
+            page_numbers: false,
+        }
+    }
+}
+
+impl Document {
+    pub fn from_text(text: &str, style: TextStyle) -> Self {
+        let mut document = Self::default();
+        document.paragraphs.clear();
+        for line in text.replace("\r\n", "\n").replace('\r', "\n").split('\n') {
+            document.paragraphs.push(Paragraph {
+                chars: line.chars().map(|ch| StyledChar { ch, style }).collect(),
+                ..Paragraph::default()
+            });
+        }
+        if document.paragraphs.is_empty() {
+            document.paragraphs.push(Paragraph::default());
+        }
+        document
+    }
+
+    pub fn len(&self) -> usize {
+        self.paragraphs
+            .iter()
+            .map(|p| p.chars.len() + 1)
+            .sum::<usize>()
+            .saturating_sub(1)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.paragraphs.len() == 1 && self.paragraphs[0].chars.is_empty()
+    }
+
+    pub fn plain_text(&self) -> String {
+        self.plain_text_with_markers(false)
+    }
+
+    pub fn plain_text_with_markers(&self, markers: bool) -> String {
+        let mut result = String::new();
+        for (index, paragraph) in self.paragraphs.iter().enumerate() {
+            if index > 0 {
+                result.push('\n');
+            }
+            if markers {
+                match self.list_marker(index) {
+                    Some(marker) => {
+                        result.push_str(&marker);
+                        result.push('\t');
+                    }
+                    None => {}
+                }
+            }
+            result.extend(paragraph.chars.iter().map(|c| c.ch));
+        }
+        result
+    }
+
+    pub fn word_count(&self) -> usize {
+        self.plain_text().split_whitespace().count()
+    }
+
+    pub fn char_count(&self) -> usize {
+        self.paragraphs.iter().map(|p| p.chars.len()).sum()
+    }
+
+    pub fn location(&self, mut position: usize) -> (usize, usize) {
+        position = position.min(self.len());
+        for (index, paragraph) in self.paragraphs.iter().enumerate() {
+            if position <= paragraph.chars.len() {
+                return (index, position);
+            }
+            position -= paragraph.chars.len() + 1;
+        }
+        let last = self.paragraphs.len() - 1;
+        (last, self.paragraphs[last].chars.len())
+    }
+
+    pub fn global_position(&self, paragraph: usize, local: usize) -> usize {
+        self.paragraphs[..paragraph]
+            .iter()
+            .map(|p| p.chars.len() + 1)
+            .sum::<usize>()
+            + local
+    }
+
+    pub fn insert_text(&mut self, mut position: usize, text: &str, style: TextStyle) -> usize {
+        position = position.min(self.len());
+        for ch in text.chars() {
+            match ch {
+                '\r' => {}
+                '\n' => {
+                    let (p, local) = self.location(position);
+                    let tail = self.paragraphs[p].chars.split_off(local);
+                    let format = self.paragraphs[p].clone();
+                    self.paragraphs.insert(
+                        p + 1,
+                        Paragraph {
+                            chars: tail,
+                            align: format.align,
+                            list: format.list,
+                            indent: format.indent,
+                            line_spacing: format.line_spacing,
+                        },
+                    );
+                    position += 1;
+                }
+                _ => {
+                    let (p, local) = self.location(position);
+                    self.paragraphs[p]
+                        .chars
+                        .insert(local, StyledChar { ch, style });
+                    position += 1;
+                }
+            }
+        }
+        position
+    }
+
+    pub fn delete_range(&mut self, start: usize, end: usize) -> usize {
+        let (start, end) = ordered(start.min(self.len()), end.min(self.len()));
+        if start == end {
+            return start;
+        }
+        let (start_p, start_local) = self.location(start);
+        let (end_p, end_local) = self.location(end);
+        if start_p == end_p {
+            self.paragraphs[start_p].chars.drain(start_local..end_local);
+        } else {
+            self.paragraphs[start_p].chars.truncate(start_local);
+            let tail = self.paragraphs[end_p].chars[end_local..].to_vec();
+            self.paragraphs[start_p].chars.extend(tail);
+            self.paragraphs.drain(start_p + 1..=end_p);
+        }
+        start
+    }
+
+    pub fn apply_style(&mut self, start: usize, end: usize, update: impl Fn(&mut TextStyle)) {
+        let (start, end) = ordered(start.min(self.len()), end.min(self.len()));
+        if start == end {
+            return;
+        }
+        let mut base = 0;
+        for paragraph in &mut self.paragraphs {
+            let paragraph_end = base + paragraph.chars.len();
+            let from = start.max(base).saturating_sub(base);
+            let to = end.min(paragraph_end).saturating_sub(base);
+            if from < to {
+                for styled in &mut paragraph.chars[from..to] {
+                    update(&mut styled.style);
+                }
+            }
+            base = paragraph_end + 1;
+        }
+    }
+
+    pub fn style_at(&self, position: usize) -> TextStyle {
+        if self.is_empty() {
+            return TextStyle::default();
+        }
+        let (p, local) = self.location(position);
+        let paragraph = &self.paragraphs[p];
+        if local < paragraph.chars.len() {
+            paragraph.chars[local].style
+        } else if local > 0 {
+            paragraph.chars[local - 1].style
+        } else {
+            self.paragraphs
+                .iter()
+                .flat_map(|p| &p.chars)
+                .next()
+                .map(|c| c.style)
+                .unwrap_or_default()
+        }
+    }
+
+    pub fn selected_text(&self, start: usize, end: usize) -> String {
+        let (start, end) = ordered(start.min(self.len()), end.min(self.len()));
+        let all: Vec<char> = self.plain_text().chars().collect();
+        all[start..end].iter().collect()
+    }
+
+    pub fn paragraph_indices(&self, start: usize, end: usize) -> Vec<usize> {
+        let (start, end) = ordered(start.min(self.len()), end.min(self.len()));
+        let start_p = self.location(start).0;
+        let mut end_p = self.location(end).0;
+        if end > start {
+            let (candidate, local) = self.location(end);
+            if local == 0 && candidate > start_p {
+                end_p = candidate - 1;
+            }
+        }
+        (start_p..=end_p).collect()
+    }
+
+    pub fn update_paragraphs(&mut self, start: usize, end: usize, update: impl Fn(&mut Paragraph)) {
+        for index in self.paragraph_indices(start, end) {
+            update(&mut self.paragraphs[index]);
+        }
+    }
+
+    pub fn word_bounds(&self, position: usize) -> (usize, usize) {
+        let chars: Vec<char> = self.plain_text().chars().collect();
+        if chars.is_empty() {
+            return (0, 0);
+        }
+        let mut at = position.min(chars.len().saturating_sub(1));
+        if chars[at].is_whitespace() && at > 0 {
+            at -= 1;
+        }
+        let is_word = chars[at].is_alphanumeric() || chars[at] == '_';
+        let same = |ch: char| (ch.is_alphanumeric() || ch == '_') == is_word && !ch.is_whitespace();
+        let mut start = at;
+        while start > 0 && same(chars[start - 1]) {
+            start -= 1;
+        }
+        let mut end = at + 1;
+        while end < chars.len() && same(chars[end]) {
+            end += 1;
+        }
+        (start, end)
+    }
+
+    pub fn previous_word(&self, position: usize) -> usize {
+        let chars: Vec<char> = self.plain_text().chars().collect();
+        let mut at = position.min(chars.len());
+        while at > 0 && chars[at - 1].is_whitespace() {
+            at -= 1;
+        }
+        while at > 0 && !chars[at - 1].is_whitespace() {
+            at -= 1;
+        }
+        at
+    }
+
+    pub fn next_word(&self, position: usize) -> usize {
+        let chars: Vec<char> = self.plain_text().chars().collect();
+        let mut at = position.min(chars.len());
+        while at < chars.len() && !chars[at].is_whitespace() {
+            at += 1;
+        }
+        while at < chars.len() && chars[at].is_whitespace() {
+            at += 1;
+        }
+        at
+    }
+
+    pub fn list_marker(&self, paragraph: usize) -> Option<String> {
+        match self.paragraphs[paragraph].list {
+            ListStyle::None => None,
+            ListStyle::Bullet => Some("•".to_string()),
+            ListStyle::Numbered => {
+                let indent = self.paragraphs[paragraph].indent;
+                let mut number = 1;
+                for index in (0..paragraph).rev() {
+                    let p = &self.paragraphs[index];
+                    if p.list == ListStyle::Numbered && p.indent == indent {
+                        number += 1;
+                    } else {
+                        break;
+                    }
+                }
+                Some(format!("{number}."))
+            }
+        }
+    }
+
+    pub fn sanitize(&mut self) {
+        if self.paragraphs.is_empty() {
+            self.paragraphs.push(Paragraph::default());
+        }
+        for p in &mut self.paragraphs {
+            p.indent = p.indent.min(8);
+            if !p.line_spacing.is_finite() || p.line_spacing <= 0.0 {
+                p.line_spacing = 1.25;
+            }
+            for c in &mut p.chars {
+                if !c.style.size.is_finite() || c.style.size <= 0.0 {
+                    c.style.size = 11.0;
+                }
+            }
+        }
+    }
+
+    pub fn push_styled_char(&mut self, ch: char, style: TextStyle) {
+        if ch == '\n' {
+            self.paragraphs.push(Paragraph::default());
+        } else {
+            self.paragraphs
+                .last_mut()
+                .expect("document always has a paragraph")
+                .chars
+                .push(StyledChar { ch, style });
+        }
+    }
+}
+
+pub fn ordered(a: usize, b: usize) -> (usize, usize) {
+    if a <= b { (a, b) } else { (b, a) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unicode_editing_uses_character_offsets() {
+        let mut doc = Document::from_text("Hello, 世界", TextStyle::default());
+        let end = doc.insert_text(7, "🦀", TextStyle::default());
+        assert_eq!(end, 8);
+        assert_eq!(doc.plain_text(), "Hello, 🦀世界");
+        doc.delete_range(5, 8);
+        assert_eq!(doc.plain_text(), "Hello世界");
+    }
+
+    #[test]
+    fn deleting_across_paragraphs_merges_them() {
+        let mut doc = Document::from_text("first\nsecond", TextStyle::default());
+        doc.delete_range(3, 9);
+        assert_eq!(doc.paragraphs.len(), 1);
+        assert_eq!(doc.plain_text(), "firond");
+    }
+
+    #[test]
+    fn formatting_only_touches_the_selection() {
+        let mut doc = Document::from_text("one\ntwo", TextStyle::default());
+        doc.apply_style(2, 5, |style| style.bold = true);
+        assert!(!doc.paragraphs[0].chars[0].style.bold);
+        assert!(doc.paragraphs[0].chars[2].style.bold);
+        assert!(doc.paragraphs[1].chars[0].style.bold);
+        assert!(!doc.paragraphs[1].chars[1].style.bold);
+    }
+
+    #[test]
+    fn numbered_lists_restart_after_other_content() {
+        let mut doc = Document::from_text("a\nb\nplain\nc", TextStyle::default());
+        doc.paragraphs[0].list = ListStyle::Numbered;
+        doc.paragraphs[1].list = ListStyle::Numbered;
+        doc.paragraphs[3].list = ListStyle::Numbered;
+        assert_eq!(doc.list_marker(0).as_deref(), Some("1."));
+        assert_eq!(doc.list_marker(1).as_deref(), Some("2."));
+        assert_eq!(doc.list_marker(3).as_deref(), Some("1."));
+    }
+
+    #[test]
+    fn inserting_newline_splits_and_preserves_paragraph_formatting() {
+        let mut doc = Document::from_text("ab", TextStyle::default());
+        doc.paragraphs[0].align = Align::Center;
+        doc.paragraphs[0].indent = 2;
+        doc.paragraphs[0].line_spacing = 1.5;
+
+        doc.insert_text(1, "\n", TextStyle::default());
+
+        assert_eq!(doc.plain_text(), "a\nb");
+        assert_eq!(doc.paragraphs.len(), 2);
+        assert_eq!(doc.paragraphs[1].align, Align::Center);
+        assert_eq!(doc.paragraphs[1].indent, 2);
+        assert_eq!(doc.paragraphs[1].line_spacing, 1.5);
+    }
+
+    #[test]
+    fn crlf_text_is_normalized_to_one_newline_per_line() {
+        let doc = Document::from_text("first\r\nsecond\rthird", TextStyle::default());
+        assert_eq!(doc.paragraphs.len(), 3);
+        assert_eq!(doc.plain_text(), "first\nsecond\nthird");
+    }
+
+    #[test]
+    fn older_document_data_defaults_page_elements() {
+        let document: Document = serde_json::from_str(r#"{"paragraphs":[{"chars":[],"align":"Left","list":"None","indent":0,"line_spacing":1.25}]}"#).unwrap();
+        assert!(document.header.is_empty());
+        assert!(document.footer.is_empty());
+        assert!(!document.page_numbers);
+    }
+}
