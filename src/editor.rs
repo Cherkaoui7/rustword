@@ -1,12 +1,10 @@
-use crate::document::{Align, Document, TextStyle, ordered};
+use crate::document::{Align, BreakBefore, Document, TextStyle, ordered};
 use eframe::egui::{
     self, Align as UiAlign, Color32, FontId, Galley, Key, Modifiers, Pos2, Rect, Sense, Stroke,
     Vec2,
 };
 use std::sync::Arc;
 
-pub const PAGE_WIDTH: f32 = 794.0;
-pub const PAGE_HEIGHT: f32 = 1123.0;
 const MARGIN_X: f32 = 88.0;
 const MARGIN_Y: f32 = 82.0;
 
@@ -40,6 +38,13 @@ pub struct Layout {
     pub pages: usize,
     width: f32,
     height: f32,
+    margin_top: f32,
+    margin_bottom: f32,
+    margin_left: f32,
+    margin_right: f32,
+    columns: u8,
+    column_width: f32,
+    column_gap: f32,
 }
 
 #[derive(Clone)]
@@ -237,17 +242,37 @@ pub fn font_id(style: TextStyle, zoom: f32) -> FontId {
 }
 
 fn build_layout(ui: &mut egui::Ui, document: &Document, zoom: f32) -> Layout {
-    let width = PAGE_WIDTH * zoom;
-    let height = PAGE_HEIGHT * zoom;
-    let margin_x = MARGIN_X * zoom;
-    let margin_y = MARGIN_Y * zoom;
+    let page_layout = document.page_layout;
+    let (page_width_pt, page_height_pt) = page_layout.dimensions_pt();
+    let points_to_pixels = 96.0 / 72.0 * zoom;
+    let width = page_width_pt * points_to_pixels;
+    let height = page_height_pt * points_to_pixels;
+    let margin_top = page_layout.margin_top * points_to_pixels;
+    let margin_bottom = page_layout.margin_bottom * points_to_pixels;
+    let margin_left = page_layout.margin_left * points_to_pixels;
+    let margin_right = page_layout.margin_right * points_to_pixels;
+    let columns = page_layout.columns.clamp(1, 3);
+    let column_gap = if columns > 1 {
+        24.0 * points_to_pixels
+    } else {
+        0.0
+    };
+    let column_width = (width - margin_left - margin_right - column_gap * (columns - 1) as f32)
+        .max(40.0)
+        / columns as f32;
     ui.fonts(|fonts| {
         let mut glyphs = Vec::new();
         let mut lines: Vec<Line> = Vec::new();
         let mut page = 0;
-        let mut y = margin_y;
+        let mut column = 0;
+        let mut y = margin_top;
 
         for (paragraph_index, paragraph) in document.paragraphs.iter().enumerate() {
+            if paragraph_index > 0 && paragraph.break_before != BreakBefore::None {
+                page += 1;
+                column = 0;
+                y = margin_top;
+            }
             let paragraph_start = document.global_position(paragraph_index, 0);
             let marker = document.list_marker(paragraph_index);
             let indent = paragraph.indent as f32 * 28.0 * zoom;
@@ -263,11 +288,10 @@ fn build_layout(ui: &mut egui::Ui, document: &Document, zoom: f32) -> Layout {
                 .as_ref()
                 .map(|galley| galley.size().x + 14.0 * zoom)
                 .unwrap_or(0.0);
-            let available = (width - margin_x * 2.0 - indent - marker_width).max(40.0);
+            let available = (column_width - indent - marker_width).max(40.0);
             let space_before = paragraph.space_before.max(0.0) * 96.0 / 72.0 * zoom;
-            if y + space_before > height - margin_y && y > margin_y + 1.0 {
-                page += 1;
-                y = margin_y;
+            if y + space_before > height - margin_bottom && y > margin_top + 1.0 {
+                advance_flow_column(&mut page, &mut column, &mut y, columns, margin_top);
             }
             y += space_before;
 
@@ -346,9 +370,8 @@ fn build_layout(ui: &mut egui::Ui, document: &Document, zoom: f32) -> Layout {
                     .map(|item| item.height)
                     .fold(first_style.size * 96.0 / 72.0 * zoom * 1.18, f32::max)
                     * paragraph.line_spacing.max(0.7);
-                if y + line_height > height - margin_y && y > margin_y + 1.0 {
-                    page += 1;
-                    y = margin_y;
+                if y + line_height > height - margin_bottom && y > margin_top + 1.0 {
+                    advance_flow_column(&mut page, &mut column, &mut y, columns, margin_top);
                 }
                 let mut content_width: f32 = line_items.iter().map(|item| item.width).sum();
                 if paragraph.align == Align::Justify && line_number + 1 < line_count {
@@ -381,7 +404,8 @@ fn build_layout(ui: &mut egui::Ui, document: &Document, zoom: f32) -> Layout {
                     Align::Center => (available - visible_width).max(0.0) / 2.0,
                     Align::Right => (available - visible_width).max(0.0),
                 };
-                let left = margin_x + indent + marker_width + offset;
+                let column_left = margin_left + column as f32 * (column_width + column_gap);
+                let left = column_left + indent + marker_width + offset;
                 let start = line_items
                     .first()
                     .map(|item| item.position)
@@ -402,7 +426,10 @@ fn build_layout(ui: &mut egui::Ui, document: &Document, zoom: f32) -> Layout {
                 });
                 if let Some(galley) = marker_galley.clone() {
                     let marker_rect = Rect::from_min_size(
-                        Pos2::new(margin_x + indent, y + (line_height - galley.size().y) / 2.0),
+                        Pos2::new(
+                            column_left + indent,
+                            y + (line_height - galley.size().y) / 2.0,
+                        ),
                         galley.size(),
                     );
                     glyphs.push(Glyph {
@@ -447,8 +474,30 @@ fn build_layout(ui: &mut egui::Ui, document: &Document, zoom: f32) -> Layout {
             pages: page + 1,
             width,
             height,
+            margin_top,
+            margin_bottom,
+            margin_left,
+            margin_right,
+            columns,
+            column_width,
+            column_gap,
         }
     })
+}
+
+fn advance_flow_column(
+    page: &mut usize,
+    column: &mut u8,
+    y: &mut f32,
+    columns: u8,
+    margin_top: f32,
+) {
+    *column += 1;
+    if *column >= columns {
+        *column = 0;
+        *page += 1;
+    }
+    *y = margin_top;
 }
 
 pub fn show(
@@ -532,7 +581,7 @@ pub fn show(
                         let page_text_color = Color32::from_gray(95);
                         if !document.header.is_empty() {
                             painter.text(
-                                Pos2::new(origin.x + MARGIN_X * zoom, origin.y + 32.0 * zoom),
+                                Pos2::new(origin.x + layout.margin_left, origin.y + 32.0 * zoom),
                                 egui::Align2::LEFT_CENTER,
                                 &document.header,
                                 page_text_font.clone(),
@@ -542,7 +591,7 @@ pub fn show(
                         if !document.footer.is_empty() {
                             painter.text(
                                 Pos2::new(
-                                    origin.x + MARGIN_X * zoom,
+                                    origin.x + layout.margin_left,
                                     origin.y + layout.height - 34.0 * zoom,
                                 ),
                                 egui::Align2::LEFT_CENTER,
@@ -554,7 +603,7 @@ pub fn show(
                         if document.page_numbers {
                             painter.text(
                                 Pos2::new(
-                                    origin.x + layout.width - MARGIN_X * zoom,
+                                    origin.x + layout.width - layout.margin_right,
                                     origin.y + layout.height - 34.0 * zoom,
                                 ),
                                 egui::Align2::RIGHT_CENTER,
@@ -562,6 +611,25 @@ pub fn show(
                                 page_text_font,
                                 page_text_color,
                             );
+                        }
+                        if layout.columns > 1 {
+                            let column_area_height =
+                                layout.height - layout.margin_top - layout.margin_bottom;
+                            for column in 1..layout.columns {
+                                let x = layout.margin_left
+                                    + column as f32 * layout.column_width
+                                    + (column as f32 - 0.5) * layout.column_gap;
+                                painter.line_segment(
+                                    [
+                                        Pos2::new(origin.x + x, origin.y + layout.margin_top),
+                                        Pos2::new(
+                                            origin.x + x,
+                                            origin.y + layout.margin_top + column_area_height,
+                                        ),
+                                    ],
+                                    Stroke::new(1.0_f32, Color32::from_gray(232)),
+                                );
+                            }
                         }
 
                         for glyph in layout.glyphs.iter().filter(|glyph| glyph.page == page) {
@@ -781,13 +849,58 @@ mod tests {
                 let layout = build_layout(ui, &document, 1.0);
                 assert!(layout.lines.len() > 1);
                 assert!(
-                    ((layout.lines[0].right - (PAGE_WIDTH - MARGIN_X)).abs()) < 1.0,
+                    ((layout.lines[0].right - (layout.width - layout.margin_right)).abs()) < 1.0,
                     "the wrapped justified line should fill the text width"
                 );
                 assert!(
-                    layout.lines.last().unwrap().right < PAGE_WIDTH - MARGIN_X - 1.0,
+                    layout.lines.last().unwrap().right < layout.width - layout.margin_right - 1.0,
                     "the final line should remain naturally aligned"
                 );
+            });
+        });
+    }
+
+    #[test]
+    fn page_size_orientation_breaks_and_columns_affect_pagination() {
+        let context = egui::Context::default();
+        context.set_fonts(crate::fonts::load_fonts());
+        let _ = context.run(Default::default(), |context| {
+            egui::CentralPanel::default().show(context, |ui| {
+                let mut document = Document::from_text("first\nsecond", TextStyle::default());
+                document.paragraphs[1].break_before = BreakBefore::Page;
+                let layout = build_layout(ui, &document, 1.0);
+                assert_eq!(layout.lines[0].page, 0);
+                assert_eq!(layout.lines[1].page, 1);
+
+                document.paragraphs[1].break_before = BreakBefore::Section;
+                let section_layout = build_layout(ui, &document, 1.0);
+                assert_eq!(section_layout.lines[1].page, 1);
+
+                document.page_layout.size = crate::document::PageSize::Letter;
+                document.page_layout.orientation = crate::document::PageOrientation::Landscape;
+                document.page_layout.margin_left = 100.0;
+                let landscape = build_layout(ui, &document, 1.0);
+                assert!((landscape.width - 1056.0).abs() < 0.1);
+                assert!((landscape.height - 816.0).abs() < 0.1);
+                assert!((landscape.lines[0].left - 100.0 * 96.0 / 72.0).abs() < 0.1);
+
+                let mut document =
+                    Document::from_text(&vec!["word"; 1200].join(" "), TextStyle::default());
+                document.page_layout.columns = 2;
+                let layout = build_layout(ui, &document, 1.0);
+                let first_page_columns: Vec<f32> = layout
+                    .lines
+                    .iter()
+                    .filter(|line| line.page == 0)
+                    .map(|line| line.left)
+                    .fold(Vec::new(), |mut columns, left| {
+                        if !columns.iter().any(|known| (known - left).abs() < 0.5) {
+                            columns.push(left);
+                        }
+                        columns
+                    });
+                assert_eq!(first_page_columns.len(), 2);
+                assert!(layout.lines.iter().any(|line| line.page > 0));
             });
         });
     }

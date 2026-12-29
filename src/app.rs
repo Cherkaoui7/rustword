@@ -1,5 +1,8 @@
-use crate::document::{Align, Document, FontFamily, ListStyle, TextStyle, ordered};
-use crate::editor::{self, EditorAction, PAGE_WIDTH};
+use crate::document::{
+    Align, BreakBefore, Document, FontFamily, ListStyle, PageLayout, PageOrientation, PageSize,
+    TextStyle, ordered,
+};
+use crate::editor::{self, EditorAction};
 use crate::file;
 use eframe::egui::{
     self, Align as UiAlign, Button, Color32, ComboBox, FontId, Key, Layout, Modifiers, RichText,
@@ -19,6 +22,7 @@ struct HistoryEntry {
 enum Tab {
     Home,
     Insert,
+    Layout,
     View,
 }
 
@@ -245,6 +249,29 @@ impl RustWordApp {
         self.record_history();
         self.document
             .update_paragraphs(self.selection().0, self.selection().1, update);
+        self.refresh_dirty();
+    }
+
+    fn update_page_layout(&mut self, update: impl FnOnce(&mut PageLayout)) {
+        let mut layout = self.document.page_layout;
+        update(&mut layout);
+        if layout != self.document.page_layout {
+            self.record_history();
+            self.document.page_layout = layout;
+            self.refresh_dirty();
+        }
+    }
+
+    fn insert_document_break(&mut self, kind: BreakBefore) {
+        self.record_history();
+        if self.has_selection() {
+            let (start, end) = self.selection();
+            self.caret = self.document.delete_range(start, end);
+            self.anchor = None;
+        }
+        self.caret = self.document.insert_break(self.caret, kind);
+        self.anchor = None;
+        self.refresh_dirty();
     }
 
     fn insert(&mut self, text: String) {
@@ -705,6 +732,7 @@ impl RustWordApp {
                     for (tab, label) in [
                         (Tab::Home, "Home"),
                         (Tab::Insert, "Insert"),
+                        (Tab::Layout, "Layout"),
                         (Tab::View, "View"),
                     ] {
                         let selected = self.tab == tab && self.show_ribbon;
@@ -759,6 +787,7 @@ impl RustWordApp {
                 ui.horizontal_wrapped(|ui| match self.tab {
                     Tab::Home => self.home_ribbon(ui),
                     Tab::Insert => self.insert_ribbon(ui),
+                    Tab::Layout => self.layout_ribbon(ui),
                     Tab::View => self.view_ribbon(ui),
                 });
             });
@@ -1136,6 +1165,127 @@ impl RustWordApp {
         });
     }
 
+    fn layout_ribbon(&mut self, ui: &mut egui::Ui) {
+        let current = self.document.page_layout;
+        ribbon_group(ui, "Page setup", |ui| {
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| {
+                    let mut size = current.size;
+                    ComboBox::from_id_salt("page-size")
+                        .selected_text(size.name())
+                        .width(82.0)
+                        .show_ui(ui, |ui| {
+                            for candidate in PageSize::PRESETS {
+                                if ui
+                                    .selectable_value(&mut size, candidate, candidate.name())
+                                    .changed()
+                                {
+                                    self.update_page_layout(|layout| layout.size = size);
+                                }
+                            }
+                        });
+                    let mut orientation = current.orientation;
+                    ComboBox::from_id_salt("page-orientation")
+                        .selected_text(match orientation {
+                            PageOrientation::Portrait => "Portrait",
+                            PageOrientation::Landscape => "Landscape",
+                        })
+                        .width(100.0)
+                        .show_ui(ui, |ui| {
+                            for (candidate, label) in [
+                                (PageOrientation::Portrait, "Portrait"),
+                                (PageOrientation::Landscape, "Landscape"),
+                            ] {
+                                if ui
+                                    .selectable_value(&mut orientation, candidate, label)
+                                    .changed()
+                                {
+                                    self.update_page_layout(|layout| {
+                                        layout.orientation = orientation
+                                    });
+                                }
+                            }
+                        });
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Margins");
+                    let margin = if current.margin_top == current.margin_bottom
+                        && current.margin_left == current.margin_right
+                    {
+                        match (current.margin_top as u32, current.margin_left as u32) {
+                            (36, 36) => "Narrow",
+                            (54, 54) => "Moderate",
+                            (96, 96) => "Wide",
+                            (61, 66) => "Normal",
+                            _ => "Custom",
+                        }
+                    } else {
+                        "Custom"
+                    };
+                    ComboBox::from_id_salt("page-margins")
+                        .selected_text(margin)
+                        .width(100.0)
+                        .show_ui(ui, |ui| {
+                            for (label, points) in [
+                                ("Narrow", 36.0),
+                                ("Moderate", 54.0),
+                                ("Normal", 66.0),
+                                ("Wide", 96.0),
+                            ] {
+                                if ui.selectable_label(margin == label, label).clicked() {
+                                    self.update_page_layout(|layout| {
+                                        layout.margin_top = points;
+                                        layout.margin_bottom = points;
+                                        layout.margin_left = points;
+                                        layout.margin_right = points;
+                                    });
+                                }
+                            }
+                        });
+                });
+            });
+        });
+        ribbon_group(ui, "Columns", |ui| {
+            ui.vertical(|ui| {
+                ui.label("Text columns");
+                let mut columns = current.columns;
+                ComboBox::from_id_salt("page-columns")
+                    .selected_text(match columns {
+                        1 => "One",
+                        2 => "Two",
+                        _ => "Three",
+                    })
+                    .width(92.0)
+                    .show_ui(ui, |ui| {
+                        for (candidate, label) in [(1, "One"), (2, "Two"), (3, "Three")] {
+                            if ui
+                                .selectable_value(&mut columns, candidate, label)
+                                .changed()
+                            {
+                                self.update_page_layout(|layout| layout.columns = columns);
+                            }
+                        }
+                    });
+            });
+        });
+        ribbon_group(ui, "Breaks", |ui| {
+            ui.vertical(|ui| {
+                if tool(ui, "Page break", false, 100.0)
+                    .on_hover_text("Start the next paragraph on a new page")
+                    .clicked()
+                {
+                    self.insert_document_break(BreakBefore::Page);
+                }
+                if tool(ui, "Section break", false, 100.0)
+                    .on_hover_text("Start a new section on a new page")
+                    .clicked()
+                {
+                    self.insert_document_break(BreakBefore::Section);
+                }
+            });
+        });
+    }
+
     fn view_ribbon(&mut self, ui: &mut egui::Ui) {
         ribbon_group(ui, "Zoom", |ui| {
             if tool(ui, "100%", self.zoom == 1.0, 62.0).clicked() {
@@ -1143,7 +1293,8 @@ impl RustWordApp {
             }
             if tool(ui, "Fit width", false, 78.0).clicked() {
                 let available = ui.ctx().screen_rect().width();
-                self.zoom = ((available - 90.0) / PAGE_WIDTH).clamp(0.6, 2.0);
+                let (page_width, _) = self.document.page_layout.dimensions_pt();
+                self.zoom = ((available - 90.0) / (page_width * 96.0 / 72.0)).clamp(0.6, 2.0);
             }
             ui.add_sized(
                 Vec2::new(112.0, 24.0),
@@ -1185,7 +1336,8 @@ impl RustWordApp {
             .frame(egui::Frame::new().fill(Color32::from_rgb(236, 239, 244)))
             .show(ctx, |ui| {
                 let rect = ui.max_rect();
-                let page_width = (PAGE_WIDTH * self.zoom).min(rect.width() - 40.0);
+                let (page_width, _) = self.document.page_layout.dimensions_pt();
+                let page_width = (page_width * 96.0 / 72.0 * self.zoom).min(rect.width() - 40.0);
                 let start = rect.center().x - page_width / 2.0;
                 let ruler = egui::Rect::from_min_size(
                     egui::Pos2::new(start, rect.top() + 3.0),

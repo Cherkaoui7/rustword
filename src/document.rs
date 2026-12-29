@@ -1,5 +1,93 @@
 use serde::{Deserialize, Serialize};
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+pub enum PageSize {
+    A4,
+    Letter,
+    Legal,
+    Custom { width_pt: f32, height_pt: f32 },
+}
+
+impl PageSize {
+    pub const PRESETS: [PageSize; 3] = [PageSize::A4, PageSize::Letter, PageSize::Legal];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::A4 => "A4",
+            Self::Letter => "Letter",
+            Self::Legal => "Legal",
+            Self::Custom { .. } => "Custom",
+        }
+    }
+
+    pub fn dimensions_pt(self) -> (f32, f32) {
+        match self {
+            Self::A4 => (595.28, 841.89),
+            Self::Letter => (612.0, 792.0),
+            Self::Legal => (612.0, 1008.0),
+            Self::Custom {
+                width_pt,
+                height_pt,
+            } => (width_pt, height_pt),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum PageOrientation {
+    Portrait,
+    Landscape,
+}
+
+impl Default for PageOrientation {
+    fn default() -> Self {
+        Self::Portrait
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+pub struct PageLayout {
+    pub size: PageSize,
+    pub orientation: PageOrientation,
+    pub margin_top: f32,
+    pub margin_bottom: f32,
+    pub margin_left: f32,
+    pub margin_right: f32,
+    pub columns: u8,
+}
+
+impl Default for PageLayout {
+    fn default() -> Self {
+        Self {
+            size: PageSize::A4,
+            orientation: PageOrientation::Portrait,
+            margin_top: 61.5,
+            margin_bottom: 61.5,
+            margin_left: 66.0,
+            margin_right: 66.0,
+            columns: 1,
+        }
+    }
+}
+
+impl PageLayout {
+    pub fn dimensions_pt(self) -> (f32, f32) {
+        let (width, height) = self.size.dimensions_pt();
+        match self.orientation {
+            PageOrientation::Portrait => (width.min(height), width.max(height)),
+            PageOrientation::Landscape => (width.max(height), width.min(height)),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum BreakBefore {
+    #[default]
+    None,
+    Page,
+    Section,
+}
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum FontFamily {
     SegoeUI,
@@ -103,6 +191,8 @@ pub struct Paragraph {
     pub space_before: f32,
     #[serde(default)]
     pub space_after: f32,
+    #[serde(default)]
+    pub break_before: BreakBefore,
 }
 
 impl Default for Paragraph {
@@ -115,6 +205,7 @@ impl Default for Paragraph {
             line_spacing: 1.25,
             space_before: 0.0,
             space_after: 0.0,
+            break_before: BreakBefore::None,
         }
     }
 }
@@ -122,6 +213,8 @@ impl Default for Paragraph {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Document {
     pub paragraphs: Vec<Paragraph>,
+    #[serde(default)]
+    pub page_layout: PageLayout,
     #[serde(default)]
     pub header: String,
     #[serde(default)]
@@ -134,6 +227,7 @@ impl Default for Document {
     fn default() -> Self {
         Self {
             paragraphs: vec![Paragraph::default()],
+            page_layout: PageLayout::default(),
             header: String::new(),
             footer: String::new(),
             page_numbers: false,
@@ -240,6 +334,7 @@ impl Document {
                             line_spacing: format.line_spacing,
                             space_before: format.space_before,
                             space_after: format.space_after,
+                            break_before: BreakBefore::None,
                         },
                     );
                     position += 1;
@@ -338,6 +433,25 @@ impl Document {
         }
     }
 
+    pub fn insert_break(&mut self, position: usize, kind: BreakBefore) -> usize {
+        let position = position.min(self.len());
+        let (paragraph, local) = self.location(position);
+        if local == 0 {
+            self.paragraphs[paragraph].break_before = kind;
+            return position;
+        }
+        if local == self.paragraphs[paragraph].chars.len() && paragraph + 1 < self.paragraphs.len()
+        {
+            self.paragraphs[paragraph + 1].break_before = kind;
+            return self.global_position(paragraph + 1, 0);
+        }
+
+        let next = self.insert_text(position, "\n", self.style_at(position));
+        let (paragraph, _) = self.location(next);
+        self.paragraphs[paragraph].break_before = kind;
+        next
+    }
+
     pub fn word_bounds(&self, position: usize) -> (usize, usize) {
         let chars: Vec<char> = self.plain_text().chars().collect();
         if chars.is_empty() {
@@ -425,6 +539,32 @@ impl Document {
                 }
             }
         }
+        if let PageSize::Custom {
+            width_pt,
+            height_pt,
+        } = self.page_layout.size
+        {
+            if !width_pt.is_finite()
+                || !height_pt.is_finite()
+                || width_pt < 72.0
+                || height_pt < 72.0
+            {
+                self.page_layout.size = PageSize::A4;
+            }
+        }
+        for margin in [
+            &mut self.page_layout.margin_top,
+            &mut self.page_layout.margin_bottom,
+            &mut self.page_layout.margin_left,
+            &mut self.page_layout.margin_right,
+        ] {
+            if !margin.is_finite() {
+                *margin = 72.0;
+            } else {
+                *margin = margin.clamp(0.0, 500.0);
+            }
+        }
+        self.page_layout.columns = self.page_layout.columns.clamp(1, 3);
     }
 
     pub fn push_styled_char(&mut self, ch: char, style: TextStyle) {
@@ -508,6 +648,30 @@ mod tests {
     }
 
     #[test]
+    fn page_and_section_breaks_mark_the_next_paragraph() {
+        let mut doc = Document::from_text("first\nsecond", TextStyle::default());
+        let second = doc.insert_break(5, BreakBefore::Page);
+        assert_eq!(second, 6);
+        assert_eq!(doc.paragraphs.len(), 2);
+        assert_eq!(doc.paragraphs[1].break_before, BreakBefore::Page);
+
+        doc.insert_break(0, BreakBefore::Section);
+        assert_eq!(doc.paragraphs[0].break_before, BreakBefore::Section);
+        assert_eq!(doc.plain_text(), "first\nsecond");
+    }
+
+    #[test]
+    fn page_layout_defaults_and_orientation_dimensions() {
+        let mut document = Document::default();
+        assert_eq!(document.page_layout.size, PageSize::A4);
+        assert_eq!(document.page_layout.columns, 1);
+        let (width, height) = document.page_layout.dimensions_pt();
+        document.page_layout.orientation = PageOrientation::Landscape;
+        let (landscape_width, landscape_height) = document.page_layout.dimensions_pt();
+        assert_eq!((landscape_width, landscape_height), (height, width));
+    }
+
+    #[test]
     fn crlf_text_is_normalized_to_one_newline_per_line() {
         let doc = Document::from_text("first\r\nsecond\rthird", TextStyle::default());
         assert_eq!(doc.paragraphs.len(), 3);
@@ -522,5 +686,7 @@ mod tests {
         assert!(!document.page_numbers);
         assert_eq!(document.paragraphs[0].space_before, 0.0);
         assert_eq!(document.paragraphs[0].space_after, 0.0);
+        assert_eq!(document.page_layout, PageLayout::default());
+        assert_eq!(document.paragraphs[0].break_before, BreakBefore::None);
     }
 }

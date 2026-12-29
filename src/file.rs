@@ -1,4 +1,6 @@
-use crate::document::{Align, Document, FontFamily, Paragraph, TextStyle};
+use crate::document::{
+    Align, BreakBefore, Document, FontFamily, PageOrientation, PageSize, Paragraph, TextStyle,
+};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -103,6 +105,18 @@ pub fn export_rtf(document: &Document) -> String {
         ));
     }
     out.push_str("}\n\\viewkind4\\uc1\n");
+    let layout = document.page_layout;
+    let (page_width, page_height) = layout.dimensions_pt();
+    out.push_str(&format!(
+        "\\paperw{}\\paperh{}\\margl{}\\margr{}\\margt{}\\margb{}\\cols{}\n",
+        (page_width * 20.0).round() as i32,
+        (page_height * 20.0).round() as i32,
+        (layout.margin_left * 20.0).round() as i32,
+        (layout.margin_right * 20.0).round() as i32,
+        (layout.margin_top * 20.0).round() as i32,
+        (layout.margin_bottom * 20.0).round() as i32,
+        layout.columns.clamp(1, 3),
+    ));
     if !document.header.is_empty() {
         out.push_str("{\\header ");
         out.push_str(&rtf_escape(&document.header));
@@ -123,6 +137,22 @@ pub fn export_rtf(document: &Document) -> String {
     }
 
     for (index, paragraph) in document.paragraphs.iter().enumerate() {
+        match paragraph.break_before {
+            BreakBefore::None => {}
+            BreakBefore::Page => out.push_str("\\page\n"),
+            BreakBefore::Section => {
+                out.push_str(&format!(
+                    "\\sect\\sectd\\cols{}\\paperw{}\\paperh{}\\margl{}\\margr{}\\margt{}\\margb{}\n",
+                    layout.columns.clamp(1, 3),
+                    (page_width * 20.0).round() as i32,
+                    (page_height * 20.0).round() as i32,
+                    (layout.margin_left * 20.0).round() as i32,
+                    (layout.margin_right * 20.0).round() as i32,
+                    (layout.margin_top * 20.0).round() as i32,
+                    (layout.margin_bottom * 20.0).round() as i32,
+                ));
+            }
+        }
         out.push_str("\\pard");
         out.push_str(match paragraph.align {
             Align::Left => "\\ql",
@@ -236,6 +266,8 @@ pub fn import_rtf(source: &str) -> Result<Document, String> {
     let mut stack: Vec<RtfState> = Vec::new();
     let chars: Vec<char> = source.chars().collect();
     let mut i = 0;
+    let mut page_width_pt = None;
+    let mut page_height_pt = None;
 
     while i < chars.len() {
         match chars[i] {
@@ -328,6 +360,16 @@ pub fn import_rtf(source: &str) -> Result<Document, String> {
                             }
                         }
                     }
+                    "page" => {
+                        if let Some(paragraph) = document.paragraphs.last_mut() {
+                            paragraph.break_before = BreakBefore::Page;
+                        }
+                    }
+                    "sect" => {
+                        if let Some(paragraph) = document.paragraphs.last_mut() {
+                            paragraph.break_before = BreakBefore::Section;
+                        }
+                    }
                     "tab" => append_char(&mut document, &mut state, '\t'),
                     "emdash" => append_char(&mut document, &mut state, '—'),
                     "endash" => append_char(&mut document, &mut state, '–'),
@@ -401,6 +443,33 @@ pub fn import_rtf(source: &str) -> Result<Document, String> {
                             }
                         }
                     }
+                    "paperw" => page_width_pt = value.map(|value| value as f32 / 20.0),
+                    "paperh" => page_height_pt = value.map(|value| value as f32 / 20.0),
+                    "margt" => {
+                        if let Some(value) = value {
+                            document.page_layout.margin_top = value.max(0) as f32 / 20.0;
+                        }
+                    }
+                    "margb" => {
+                        if let Some(value) = value {
+                            document.page_layout.margin_bottom = value.max(0) as f32 / 20.0;
+                        }
+                    }
+                    "margl" => {
+                        if let Some(value) = value {
+                            document.page_layout.margin_left = value.max(0) as f32 / 20.0;
+                        }
+                    }
+                    "margr" => {
+                        if let Some(value) = value {
+                            document.page_layout.margin_right = value.max(0) as f32 / 20.0;
+                        }
+                    }
+                    "cols" => {
+                        if let Some(value) = value {
+                            document.page_layout.columns = value.clamp(1, 3) as u8;
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -416,6 +485,34 @@ pub fn import_rtf(source: &str) -> Result<Document, String> {
     }
     if document.page_numbers {
         document.footer = document.footer.trim_end_matches('\t').to_string();
+    }
+    if let (Some(width), Some(height)) = (page_width_pt, page_height_pt) {
+        let landscape = width > height;
+        let (portrait_width, portrait_height) = if landscape {
+            (height, width)
+        } else {
+            (width, height)
+        };
+        document.page_layout.size = [
+            (PageSize::A4, 595.28, 841.89),
+            (PageSize::Letter, 612.0, 792.0),
+            (PageSize::Legal, 612.0, 1008.0),
+        ]
+        .into_iter()
+        .find(|(_, preset_width, preset_height)| {
+            (portrait_width - preset_width).abs() < 1.0
+                && (portrait_height - preset_height).abs() < 1.0
+        })
+        .map(|(size, _, _)| size)
+        .unwrap_or(PageSize::Custom {
+            width_pt: portrait_width,
+            height_pt: portrait_height,
+        });
+        document.page_layout.orientation = if landscape {
+            PageOrientation::Landscape
+        } else {
+            PageOrientation::Portrait
+        };
     }
     Ok(document)
 }
@@ -509,6 +606,7 @@ fn decode_windows_1252(byte: u8) -> char {
 }
 
 pub fn export_html(document: &Document) -> String {
+    let (page_width, page_height) = document.page_layout.dimensions_pt();
     let mut body = String::new();
     for (index, paragraph) in document.paragraphs.iter().enumerate() {
         let align = match paragraph.align {
@@ -517,12 +615,17 @@ pub fn export_html(document: &Document) -> String {
             Align::Right => "right",
             Align::Justify => "justify",
         };
+        let break_before = match paragraph.break_before {
+            BreakBefore::None => "",
+            BreakBefore::Page | BreakBefore::Section => "break-before:page;",
+        };
         body.push_str(&format!(
-            "<p style=\"text-align:{align};margin-left:{}em;margin-top:{}pt;margin-bottom:{}pt;line-height:{}\">",
+            "<p style=\"text-align:{align};margin-left:{}em;margin-top:{}pt;margin-bottom:{}pt;line-height:{};{}\">",
             paragraph.indent,
             paragraph.space_before.max(0.0),
             paragraph.space_after.max(0.0),
-            paragraph.line_spacing
+            paragraph.line_spacing,
+            break_before,
         ));
         if let Some(marker) = document.list_marker(index) {
             body.push_str(&format!("{}&nbsp;&nbsp;", html_escape(&marker)));
@@ -578,7 +681,16 @@ pub fn export_html(document: &Document) -> String {
         String::new()
     };
     format!(
-        "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<title>RustWord Document</title>\n<style>body{{background:#eceff4;margin:0;padding:40px;font-family:'Segoe UI',sans-serif}}main{{box-sizing:border-box;display:flex;flex-direction:column;max-width:794px;min-height:1123px;margin:auto;background:white;padding:64px 80px;box-shadow:0 4px 24px #0002}}.document-header{{margin-bottom:28px;padding-bottom:8px;border-bottom:1px solid #d8dee8;color:#5a6573;font-size:10pt}}.document-footer{{display:flex;justify-content:space-between;margin-top:auto;padding-top:12px;border-top:1px solid #d8dee8;color:#5a6573;font-size:10pt}}@media print{{body{{background:white;padding:0}}main{{box-shadow:none;max-width:none;min-height:0}}.page-number-value{{font-size:0}}.page-number-value::after{{content:counter(page);font-size:10pt}}}}</style>\n</head>\n<body><main>\n{header}{body}{footer}</main></body>\n</html>\n"
+        "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<title>RustWord Document</title>\n<style>@page{{size:{page_width}pt {page_height}pt;margin:{}pt {}pt {}pt {}pt}}body{{background:#eceff4;margin:0;padding:40px;font-family:'Segoe UI',sans-serif}}main{{box-sizing:border-box;display:block;width:{page_width}pt;min-height:{page_height}pt;margin:auto;background:white;padding:{}pt {}pt {}pt {}pt;column-count:{};column-gap:24pt;box-shadow:0 4px 24px #0002}}.document-header{{margin-bottom:28px;padding-bottom:8px;border-bottom:1px solid #d8dee8;color:#5a6573;font-size:10pt;column-span:all}}.document-footer{{display:flex;justify-content:space-between;margin-top:12pt;padding-top:12px;border-top:1px solid #d8dee8;color:#5a6573;font-size:10pt;column-span:all}}@media print{{body{{background:white;padding:0}}main{{box-shadow:none;margin:0}}.page-number-value{{font-size:0}}.page-number-value::after{{content:counter(page);font-size:10pt}}}}</style>\n</head>\n<body><main>\n{header}{body}{footer}</main></body>\n</html>\n",
+        document.page_layout.margin_top,
+        document.page_layout.margin_right,
+        document.page_layout.margin_bottom,
+        document.page_layout.margin_left,
+        document.page_layout.margin_top,
+        document.page_layout.margin_right,
+        document.page_layout.margin_bottom,
+        document.page_layout.margin_left,
+        document.page_layout.columns.clamp(1, 3),
     )
 }
 
@@ -608,6 +720,15 @@ mod tests {
         document.paragraphs[1].line_spacing = 1.5;
         document.paragraphs[1].space_before = 6.0;
         document.paragraphs[1].space_after = 12.0;
+        document.paragraphs[1].break_before = BreakBefore::Section;
+        document.paragraphs[0].break_before = BreakBefore::Page;
+        document.page_layout.size = PageSize::Letter;
+        document.page_layout.orientation = PageOrientation::Landscape;
+        document.page_layout.margin_top = 54.0;
+        document.page_layout.margin_bottom = 54.0;
+        document.page_layout.margin_left = 48.0;
+        document.page_layout.margin_right = 48.0;
+        document.page_layout.columns = 2;
         document.header = "RustWord".to_string();
         document.footer = "Confidential".to_string();
         document.page_numbers = true;
@@ -619,6 +740,13 @@ mod tests {
         assert_eq!(imported.paragraphs[1].line_spacing, 1.5);
         assert_eq!(imported.paragraphs[1].space_before, 6.0);
         assert_eq!(imported.paragraphs[1].space_after, 12.0);
+        assert_eq!(imported.paragraphs[1].break_before, BreakBefore::Section);
+        assert_eq!(imported.paragraphs[0].break_before, BreakBefore::Page);
+        assert_eq!(imported.page_layout.size, PageSize::Letter);
+        assert_eq!(imported.page_layout.orientation, PageOrientation::Landscape);
+        assert_eq!(imported.page_layout.columns, 2);
+        assert_eq!(imported.page_layout.margin_top, 54.0);
+        assert_eq!(imported.page_layout.margin_left, 48.0);
         assert_eq!(imported.header, document.header);
         assert_eq!(imported.footer, document.footer);
         assert!(imported.page_numbers);
@@ -640,6 +768,10 @@ mod tests {
         document.paragraphs[0].line_spacing = 1.5;
         document.paragraphs[0].space_before = 4.0;
         document.paragraphs[0].space_after = 8.0;
+        document.paragraphs[0].break_before = BreakBefore::Page;
+        document.page_layout.size = PageSize::Legal;
+        document.page_layout.orientation = PageOrientation::Landscape;
+        document.page_layout.columns = 3;
         document.header = "Company name".to_string();
         document.footer = "Confidential".to_string();
         document.page_numbers = true;
@@ -652,6 +784,9 @@ mod tests {
         assert!(html.contains("Page <span class=\"page-number-value\">1</span>"));
         assert!(html.contains("text-align:justify"));
         assert!(html.contains("margin-top:4pt;margin-bottom:8pt;line-height:1.5"));
+        assert!(html.contains("@page{size:1008pt 612pt"));
+        assert!(html.contains("column-count:3"));
+        assert!(html.contains("break-before:page"));
     }
 
     #[test]
