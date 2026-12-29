@@ -125,16 +125,19 @@ pub fn export_rtf(document: &Document) -> String {
     for (index, paragraph) in document.paragraphs.iter().enumerate() {
         out.push_str("\\pard");
         out.push_str(match paragraph.align {
-            Align::Left | Align::Justify => "\\ql",
+            Align::Left => "\\ql",
             Align::Center => "\\qc",
             Align::Right => "\\qr",
+            Align::Justify => "\\qj",
         });
         if paragraph.indent > 0 {
             out.push_str(&format!("\\li{}", paragraph.indent as i32 * 360));
         }
         out.push_str(&format!(
-            "\\sl{}\\slmult1 ",
-            (paragraph.line_spacing * 240.0).round() as i32
+            "\\sb{}\\sa{}\\sl{}\\slmult1 ",
+            (paragraph.space_before.max(0.0) * 20.0).round() as i32,
+            (paragraph.space_after.max(0.0) * 20.0).round() as i32,
+            (paragraph.line_spacing * 240.0).round() as i32,
         ));
         if let Some(marker) = document.list_marker(index) {
             out.push_str(&rtf_escape(&format!("{marker}\\tab ")));
@@ -368,6 +371,8 @@ pub fn import_rtf(source: &str) -> Result<Document, String> {
                             p.align = Align::Left;
                             p.indent = 0;
                             p.line_spacing = 1.25;
+                            p.space_before = 0.0;
+                            p.space_after = 0.0;
                         }
                     }
                     "li" => {
@@ -380,6 +385,18 @@ pub fn import_rtf(source: &str) -> Result<Document, String> {
                             if let Some(value) = value {
                                 if value > 0 {
                                     p.line_spacing = value as f32 / 240.0;
+                                }
+                            }
+                        }
+                    }
+                    "sb" | "sa" => {
+                        if let Some(p) = document.paragraphs.last_mut() {
+                            if let Some(value) = value {
+                                let spacing = value.max(0) as f32 / 20.0;
+                                if word == "sb" {
+                                    p.space_before = spacing;
+                                } else {
+                                    p.space_after = spacing;
                                 }
                             }
                         }
@@ -501,8 +518,11 @@ pub fn export_html(document: &Document) -> String {
             Align::Justify => "justify",
         };
         body.push_str(&format!(
-            "<p style=\"text-align:{align};margin-left:{}em;line-height:{}\">",
-            paragraph.indent, paragraph.line_spacing
+            "<p style=\"text-align:{align};margin-left:{}em;margin-top:{}pt;margin-bottom:{}pt;line-height:{}\">",
+            paragraph.indent,
+            paragraph.space_before.max(0.0),
+            paragraph.space_after.max(0.0),
+            paragraph.line_spacing
         ));
         if let Some(marker) = document.list_marker(index) {
             body.push_str(&format!("{}&nbsp;&nbsp;", html_escape(&marker)));
@@ -584,7 +604,10 @@ mod tests {
             style.color = [200, 30, 40];
             style.highlight = Some([255, 240, 150]);
         });
-        document.paragraphs[1].align = Align::Center;
+        document.paragraphs[1].align = Align::Justify;
+        document.paragraphs[1].line_spacing = 1.5;
+        document.paragraphs[1].space_before = 6.0;
+        document.paragraphs[1].space_after = 12.0;
         document.header = "RustWord".to_string();
         document.footer = "Confidential".to_string();
         document.page_numbers = true;
@@ -592,7 +615,10 @@ mod tests {
         assert_eq!(imported.plain_text(), document.plain_text());
         assert!(imported.paragraphs[0].chars[0].style.bold);
         assert_eq!(imported.paragraphs[0].chars[0].style.color, [200, 30, 40]);
-        assert_eq!(imported.paragraphs[1].align, Align::Center);
+        assert_eq!(imported.paragraphs[1].align, Align::Justify);
+        assert_eq!(imported.paragraphs[1].line_spacing, 1.5);
+        assert_eq!(imported.paragraphs[1].space_before, 6.0);
+        assert_eq!(imported.paragraphs[1].space_after, 12.0);
         assert_eq!(imported.header, document.header);
         assert_eq!(imported.footer, document.footer);
         assert!(imported.page_numbers);
@@ -610,6 +636,10 @@ mod tests {
     #[test]
     fn html_exports_headers_footers_and_page_numbers() {
         let mut document = Document::from_text("Page content", TextStyle::default());
+        document.paragraphs[0].align = Align::Justify;
+        document.paragraphs[0].line_spacing = 1.5;
+        document.paragraphs[0].space_before = 4.0;
+        document.paragraphs[0].space_after = 8.0;
         document.header = "Company name".to_string();
         document.footer = "Confidential".to_string();
         document.page_numbers = true;
@@ -620,6 +650,8 @@ mod tests {
         assert!(html.contains("<footer class=\"document-footer\">"));
         assert!(html.contains("Confidential"));
         assert!(html.contains("Page <span class=\"page-number-value\">1</span>"));
+        assert!(html.contains("text-align:justify"));
+        assert!(html.contains("margin-top:4pt;margin-bottom:8pt;line-height:1.5"));
     }
 
     #[test]

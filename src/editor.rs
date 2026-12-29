@@ -264,6 +264,12 @@ fn build_layout(ui: &mut egui::Ui, document: &Document, zoom: f32) -> Layout {
                 .map(|galley| galley.size().x + 14.0 * zoom)
                 .unwrap_or(0.0);
             let available = (width - margin_x * 2.0 - indent - marker_width).max(40.0);
+            let space_before = paragraph.space_before.max(0.0) * 96.0 / 72.0 * zoom;
+            if y + space_before > height - margin_y && y > margin_y + 1.0 {
+                page += 1;
+                y = margin_y;
+            }
+            y += space_before;
 
             let mut items = Vec::new();
             for (local, styled) in paragraph.chars.iter().enumerate() {
@@ -333,7 +339,8 @@ fn build_layout(ui: &mut egui::Ui, document: &Document, zoom: f32) -> Layout {
                 }
             }
 
-            for line_items in token_lines {
+            let line_count = token_lines.len();
+            for (line_number, mut line_items) in token_lines.into_iter().enumerate() {
                 let line_height = line_items
                     .iter()
                     .map(|item| item.height)
@@ -343,7 +350,26 @@ fn build_layout(ui: &mut egui::Ui, document: &Document, zoom: f32) -> Layout {
                     page += 1;
                     y = margin_y;
                 }
-                let content_width: f32 = line_items.iter().map(|item| item.width).sum();
+                let mut content_width: f32 = line_items.iter().map(|item| item.width).sum();
+                if paragraph.align == Align::Justify && line_number + 1 < line_count {
+                    let space_count = line_items
+                        .iter()
+                        .enumerate()
+                        .filter(|(index, item)| {
+                            index + 1 < line_items.len() && (item.ch == ' ' || item.ch == '\t')
+                        })
+                        .count();
+                    if space_count > 0 {
+                        let extra_space = (available - content_width).max(0.0) / space_count as f32;
+                        let interior_count = line_items.len().saturating_sub(1);
+                        for item in line_items.iter_mut().take(interior_count) {
+                            if item.ch == ' ' || item.ch == '\t' {
+                                item.width += extra_space;
+                            }
+                        }
+                        content_width = line_items.iter().map(|item| item.width).sum();
+                    }
+                }
                 let trailing = line_items
                     .last()
                     .filter(|item| item.ch == ' ' || item.ch == '\t')
@@ -413,6 +439,7 @@ fn build_layout(ui: &mut egui::Ui, document: &Document, zoom: f32) -> Layout {
                 }
                 y += line_height;
             }
+            y += paragraph.space_after.max(0.0) * 96.0 / 72.0 * zoom;
         }
         Layout {
             glyphs,
@@ -728,6 +755,41 @@ pub fn show(
         actions,
         pages: layout.pages,
         current_page: layout.page_for_position(move_target.unwrap_or(caret)) + 1,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paragraph_spacing_and_justification_change_layout() {
+        let context = egui::Context::default();
+        context.set_fonts(crate::fonts::load_fonts());
+        let _ = context.run(Default::default(), |context| {
+            egui::CentralPanel::default().show(context, |ui| {
+                let mut document = Document::from_text("first\nsecond", TextStyle::default());
+                document.paragraphs[0].space_after = 12.0;
+                document.paragraphs[1].space_before = 6.0;
+                let layout = build_layout(ui, &document, 1.0);
+                let gap = layout.lines[1].y - layout.lines[0].y - layout.lines[0].height;
+                assert!((gap - 24.0).abs() < 0.5);
+
+                let mut document =
+                    Document::from_text(&["word"; 20].join(" "), TextStyle::default());
+                document.paragraphs[0].align = Align::Justify;
+                let layout = build_layout(ui, &document, 1.0);
+                assert!(layout.lines.len() > 1);
+                assert!(
+                    ((layout.lines[0].right - (PAGE_WIDTH - MARGIN_X)).abs()) < 1.0,
+                    "the wrapped justified line should fill the text width"
+                );
+                assert!(
+                    layout.lines.last().unwrap().right < PAGE_WIDTH - MARGIN_X - 1.0,
+                    "the final line should remain naturally aligned"
+                );
+            });
+        });
     }
 }
 

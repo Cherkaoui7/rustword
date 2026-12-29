@@ -99,6 +99,10 @@ pub struct Paragraph {
     pub list: ListStyle,
     pub indent: u8,
     pub line_spacing: f32,
+    #[serde(default)]
+    pub space_before: f32,
+    #[serde(default)]
+    pub space_after: f32,
 }
 
 impl Default for Paragraph {
@@ -109,6 +113,8 @@ impl Default for Paragraph {
             list: ListStyle::None,
             indent: 0,
             line_spacing: 1.25,
+            space_before: 0.0,
+            space_after: 0.0,
         }
     }
 }
@@ -232,6 +238,8 @@ impl Document {
                             list: format.list,
                             indent: format.indent,
                             line_spacing: format.line_spacing,
+                            space_before: format.space_before,
+                            space_after: format.space_after,
                         },
                     );
                     position += 1;
@@ -405,6 +413,12 @@ impl Document {
             if !p.line_spacing.is_finite() || p.line_spacing <= 0.0 {
                 p.line_spacing = 1.25;
             }
+            if !p.space_before.is_finite() || p.space_before < 0.0 {
+                p.space_before = 0.0;
+            }
+            if !p.space_after.is_finite() || p.space_after < 0.0 {
+                p.space_after = 0.0;
+            }
             for c in &mut p.chars {
                 if !c.style.size.is_finite() || c.style.size <= 0.0 {
                     c.style.size = 11.0;
@@ -479,6 +493,8 @@ mod tests {
         doc.paragraphs[0].align = Align::Center;
         doc.paragraphs[0].indent = 2;
         doc.paragraphs[0].line_spacing = 1.5;
+        doc.paragraphs[0].space_before = 6.0;
+        doc.paragraphs[0].space_after = 12.0;
 
         doc.insert_text(1, "\n", TextStyle::default());
 
@@ -487,6 +503,8 @@ mod tests {
         assert_eq!(doc.paragraphs[1].align, Align::Center);
         assert_eq!(doc.paragraphs[1].indent, 2);
         assert_eq!(doc.paragraphs[1].line_spacing, 1.5);
+        assert_eq!(doc.paragraphs[1].space_before, 6.0);
+        assert_eq!(doc.paragraphs[1].space_after, 12.0);
     }
 
     #[test]
@@ -502,5 +520,7 @@ mod tests {
         assert!(document.header.is_empty());
         assert!(document.footer.is_empty());
         assert!(!document.page_numbers);
+        assert_eq!(document.paragraphs[0].space_before, 0.0);
+        assert_eq!(document.paragraphs[0].space_after, 0.0);
     }
 }

@@ -739,8 +739,16 @@ impl RustWordApp {
         if !self.show_ribbon {
             return;
         }
+        let screen_width = ctx.screen_rect().width();
+        let ribbon_height = if screen_width < 850.0 {
+            315.0
+        } else if screen_width < 1280.0 {
+            210.0
+        } else {
+            105.0
+        };
         egui::TopBottomPanel::top("ribbon")
-            .exact_height(105.0)
+            .exact_height(ribbon_height)
             .frame(
                 egui::Frame::new()
                     .fill(Color32::from_rgb(248, 250, 253))
@@ -748,7 +756,7 @@ impl RustWordApp {
                     .stroke(Stroke::new(1.0_f32, Color32::from_gray(225))),
             )
             .show(ctx, |ui| {
-                ui.horizontal(|ui| match self.tab {
+                ui.horizontal_wrapped(|ui| match self.tab {
                     Tab::Home => self.home_ribbon(ui),
                     Tab::Insert => self.insert_ribbon(ui),
                     Tab::View => self.view_ribbon(ui),
@@ -942,10 +950,10 @@ impl RustWordApp {
             ui.vertical(|ui| {
                 ui.horizontal(|ui| {
                     for (align, label, tooltip) in [
-                        (Align::Left, "≡", "Align left"),
-                        (Align::Center, "≣", "Center"),
-                        (Align::Right, "≡", "Align right"),
-                        (Align::Justify, "☰", "Justify"),
+                        (Align::Left, "L", "Align left"),
+                        (Align::Center, "C", "Center"),
+                        (Align::Right, "R", "Align right"),
+                        (Align::Justify, "J", "Justify"),
                     ] {
                         if tool(ui, label, paragraph.align == align, 31.0)
                             .on_hover_text(tooltip)
@@ -990,7 +998,7 @@ impl RustWordApp {
                     {
                         self.format_paragraphs(|p| p.indent = (p.indent + 1).min(8));
                     }
-                    ui.label("Spacing");
+                    ui.label("Line");
                     let mut spacing = paragraph.line_spacing;
                     ComboBox::from_id_salt("line-spacing")
                         .selected_text(format!("{spacing:.2}"))
@@ -1006,6 +1014,44 @@ impl RustWordApp {
                                     .changed()
                                 {
                                     self.format_paragraphs(|p| p.line_spacing = spacing);
+                                }
+                            }
+                        });
+                    ui.label("Before");
+                    let mut space_before = paragraph.space_before;
+                    ComboBox::from_id_salt("paragraph-space-before")
+                        .selected_text(format!("{space_before:.0}"))
+                        .width(48.0)
+                        .show_ui(ui, |ui| {
+                            for candidate in [0.0, 4.0, 8.0, 12.0, 16.0, 24.0] {
+                                if ui
+                                    .selectable_value(
+                                        &mut space_before,
+                                        candidate,
+                                        format!("{candidate:.0} pt"),
+                                    )
+                                    .changed()
+                                {
+                                    self.format_paragraphs(|p| p.space_before = space_before);
+                                }
+                            }
+                        });
+                    ui.label("After");
+                    let mut space_after = paragraph.space_after;
+                    ComboBox::from_id_salt("paragraph-space-after")
+                        .selected_text(format!("{space_after:.0}"))
+                        .width(48.0)
+                        .show_ui(ui, |ui| {
+                            for candidate in [0.0, 4.0, 8.0, 12.0, 16.0, 24.0] {
+                                if ui
+                                    .selectable_value(
+                                        &mut space_after,
+                                        candidate,
+                                        format!("{candidate:.0} pt"),
+                                    )
+                                    .changed()
+                                {
+                                    self.format_paragraphs(|p| p.space_after = space_after);
                                 }
                             }
                         });
@@ -1584,23 +1630,32 @@ fn selected_button(ui: &mut egui::Ui, button: Button<'_>) -> egui::Response {
     .inner
 }
 
-fn ribbon_group(ui: &mut egui::Ui, title: &str, content: impl FnOnce(&mut egui::Ui)) {
-    ui.vertical(|ui| {
+fn ribbon_group(
+    ui: &mut egui::Ui,
+    title: &str,
+    content: impl FnOnce(&mut egui::Ui),
+) -> egui::Response {
+    let response = ui.vertical(|ui| {
         ui.set_min_height(85.0);
-        ui.horizontal(|ui| {
+        let row = ui.horizontal(|ui| {
             ui.add_space(3.0);
             content(ui);
             ui.add_space(3.0);
         });
-        ui.with_layout(Layout::bottom_up(UiAlign::Center), |ui| {
-            ui.label(
-                RichText::new(title)
-                    .size(10.5)
-                    .color(Color32::from_gray(115)),
-            );
-        });
+        ui.allocate_ui_with_layout(
+            Vec2::new(row.response.rect.width(), 16.0),
+            Layout::bottom_up(UiAlign::Center),
+            |ui| {
+                ui.label(
+                    RichText::new(title)
+                        .size(10.5)
+                        .color(Color32::from_gray(115)),
+                );
+            },
+        );
     });
     ui.separator();
+    response.response
 }
 
 #[allow(dead_code)]
@@ -1645,5 +1700,26 @@ mod tests {
             Some(editor::CursorMove::Up)
         ));
         assert_eq!(events, vec![egui::Event::Text("keep".to_owned())]);
+    }
+
+    #[test]
+    fn ribbon_group_does_not_expand_to_fill_the_available_width() {
+        let context = egui::Context::default();
+        let mut group_width = 0.0;
+        let _ = context.run(Default::default(), |context| {
+            egui::CentralPanel::default().show(context, |ui| {
+                ui.horizontal(|ui| {
+                    let group = ribbon_group(ui, "Clipboard", |ui| {
+                        ui.add(Button::new("Paste").min_size(Vec2::new(52.0, 28.0)));
+                    });
+                    group_width = group.rect.width();
+                });
+            });
+        });
+
+        assert!(
+            group_width < 200.0,
+            "group width should follow its controls"
+        );
     }
 }
