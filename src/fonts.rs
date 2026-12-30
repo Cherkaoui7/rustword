@@ -10,6 +10,20 @@ pub fn load_fonts() -> FontDefinitions {
         .get(&egui::FontFamily::Proportional)
         .cloned()
         .unwrap_or_default();
+    let mut symbol_fonts: Vec<String> = Vec::new();
+    for (name, file) in [
+        ("rustword-segoe-ui-symbol", "seguisym.ttf"),
+        ("rustword-segoe-ui-emoji", "seguiemj.ttf"),
+        ("rustword-consolas", "consola.ttf"),
+    ] {
+        let path = Path::new("C:\\Windows\\Fonts").join(file);
+        if let Ok(bytes) = std::fs::read(path) {
+            definitions
+                .font_data
+                .insert(name.to_string(), Arc::new(FontData::from_owned(bytes)));
+            symbol_fonts.push(name.to_string());
+        }
+    }
     let mut first_ui_font = None;
     let mut first_mono_font = None;
 
@@ -43,7 +57,10 @@ pub fn load_fonts() -> FontDefinitions {
                 definitions
                     .font_data
                     .insert(data_name.clone(), Arc::new(FontData::from_owned(bytes)));
-                definitions.families.insert(family, vec![data_name.clone()]);
+                let mut family_fonts = vec![data_name.clone()];
+                family_fonts.extend(symbol_fonts.iter().cloned());
+                family_fonts.extend(fallback.iter().cloned());
+                definitions.families.insert(family, family_fonts);
                 if font == FontFamily::SegoeUI && index == 0 {
                     first_ui_font = Some(data_name.clone());
                 }
@@ -51,23 +68,27 @@ pub fn load_fonts() -> FontDefinitions {
                     first_mono_font = Some(data_name);
                 }
             } else {
-                definitions.families.insert(family, fallback.clone());
+                let mut family_fonts = symbol_fonts.clone();
+                family_fonts.extend(fallback.iter().cloned());
+                definitions.families.insert(family, family_fonts);
             }
         }
     }
     if let Some(ui_font) = first_ui_font {
-        definitions
+        let family = definitions
             .families
             .entry(egui::FontFamily::Proportional)
-            .or_default()
-            .insert(0, ui_font);
+            .or_default();
+        family.insert(0, ui_font);
+        family.extend(symbol_fonts.iter().cloned());
     }
     if let Some(mono_font) = first_mono_font {
-        definitions
+        let family = definitions
             .families
             .entry(egui::FontFamily::Monospace)
-            .or_default()
-            .insert(0, mono_font);
+            .or_default();
+        family.insert(0, mono_font);
+        family.extend(symbol_fonts.iter().cloned());
     }
     definitions
 }

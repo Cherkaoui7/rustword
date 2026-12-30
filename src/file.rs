@@ -1,10 +1,13 @@
 use crate::document::{
-    Align, BreakBefore, Document, FontFamily, PageOrientation, PageSize, Paragraph, TextStyle,
+    Align, BreakBefore, Document, FontFamily, InlineElement, ListStyle, PageOrientation, PageSize,
+    Paragraph, TextStyle,
 };
+use base64::Engine;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
+use std::io::Cursor;
 use std::path::Path;
 
 #[derive(Serialize, Deserialize)]
@@ -60,7 +63,7 @@ pub fn save(path: &Path, document: &Document) -> Result<(), String> {
         })
         .map_err(|e| e.to_string())?,
         "rtf" => export_rtf(document),
-        "txt" | "md" => document.plain_text_with_markers(true),
+        "txt" | "md" => export_plain_text(document),
         "html" | "htm" => export_html(document),
         _ => return Err("Use .rwd, .rtf, .txt, or .html when saving.".to_string()),
     };
@@ -77,6 +80,9 @@ pub fn export_rtf(document: &Document) -> String {
         for c in &paragraph.chars {
             if !colors.contains(&c.style.color) {
                 colors.push(c.style.color);
+            }
+            if c.hyperlink.is_some() && !colors.contains(&[35, 93, 171]) {
+                colors.push([35, 93, 171]);
             }
             if let Some(highlight) = c.style.highlight {
                 if !colors.contains(&highlight) {
@@ -170,25 +176,56 @@ pub fn export_rtf(document: &Document) -> String {
             (paragraph.line_spacing * 240.0).round() as i32,
         ));
         if let Some(marker) = document.list_marker(index) {
-            out.push_str(&rtf_escape(&format!("{marker}\\tab ")));
+            out.push_str(&rtf_escape(&marker));
+            out.push_str("\\tab ");
         }
         if paragraph.chars.is_empty() {
             out.push_str("\\f0\\fs22");
         }
         for styled in &paragraph.chars {
+            if let Some(element) = &styled.element {
+                if let InlineElement::Image {
+                    pixel_width,
+                    pixel_height,
+                    rgba,
+                    width_pt,
+                    height_pt,
+                    ..
+                } = element
+                    && let Some(png) = image_png(*pixel_width, *pixel_height, rgba.as_slice())
+                {
+                    out.push_str(&format!(
+                        "{{\\pict\\pngblip\\picw{pixel_width}\\pich{pixel_height}\\picwgoal{}\\pichgoal{} ",
+                        (width_pt * 20.0).round() as i32,
+                        (height_pt * 20.0).round() as i32,
+                    ));
+                    for byte in png {
+                        out.push_str(&format!("{byte:02x}"));
+                    }
+                    out.push('}');
+                } else {
+                    out.push_str(&rtf_escape(&element.plain_text()));
+                }
+                continue;
+            }
             let style = styled.style;
             let font = FontFamily::ALL
                 .iter()
                 .position(|candidate| *candidate == style.font)
                 .unwrap_or(0);
+            let link_color = styled
+                .hyperlink
+                .as_ref()
+                .map(|_| color_index([35, 93, 171]))
+                .unwrap_or_else(|| color_index(style.color));
             out.push_str(&format!(
                 "{{\\f{font}\\fs{}\\b{}\\i{}\\ul{}\\strike{}\\cf{}",
                 (style.size * 2.0).round() as i32,
                 u8::from(style.bold),
                 u8::from(style.italic),
-                u8::from(style.underline),
+                u8::from(style.underline || styled.hyperlink.is_some()),
                 u8::from(style.strikethrough),
-                color_index(style.color)
+                link_color
             ));
             if let Some(highlight) = style.highlight {
                 out.push_str(&format!("\\highlight{}", color_index(highlight)));
@@ -337,8 +374,16 @@ pub fn import_rtf(source: &str) -> Result<Document, String> {
                         state.destination = RtfDestination::Footer;
                         state.skip = false;
                     }
-                    "fonttbl" | "colortbl" | "stylesheet" | "info" | "pict" | "object"
-                    | "footnote" | "annotation" | "fldinst" | "fldrslt" => state.skip = true,
+                    "pict" => {
+                        let (group, next) = take_rtf_group(&chars, i);
+                        if !state.skip {
+                            import_rtf_picture(&mut document, &state, &group);
+                        }
+                        stack.pop();
+                        i = next;
+                    }
+                    "fonttbl" | "colortbl" | "stylesheet" | "info" | "object" | "footnote"
+                    | "annotation" | "fldinst" | "fldrslt" => state.skip = true,
                     "uc" => state.unicode_fallback = value.unwrap_or(1).max(0) as usize,
                     "u" => {
                         if let Some(value) = value {
@@ -486,6 +531,7 @@ pub fn import_rtf(source: &str) -> Result<Document, String> {
     if document.page_numbers {
         document.footer = document.footer.trim_end_matches('\t').to_string();
     }
+    recover_list_styles(&mut document);
     if let (Some(width), Some(height)) = (page_width_pt, page_height_pt) {
         let landscape = width > height;
         let (portrait_width, portrait_height) = if landscape {
@@ -517,6 +563,99 @@ pub fn import_rtf(source: &str) -> Result<Document, String> {
     Ok(document)
 }
 
+fn take_rtf_group(chars: &[char], start: usize) -> (String, usize) {
+    let mut depth = 0usize;
+    let mut content = String::new();
+    let mut index = start;
+    while index < chars.len() {
+        let ch = chars[index];
+        index += 1;
+        match ch {
+            '{' => {
+                depth += 1;
+                content.push(ch);
+            }
+            '}' if depth == 0 => break,
+            '}' => {
+                depth -= 1;
+                content.push(ch);
+            }
+            _ => content.push(ch),
+        }
+    }
+    (content, index)
+}
+
+fn import_rtf_picture(document: &mut Document, state: &RtfState, group: &str) {
+    let number = |pattern: &str| -> Option<f32> {
+        Regex::new(pattern)
+            .ok()?
+            .captures(group)?
+            .get(1)?
+            .as_str()
+            .parse::<f32>()
+            .ok()
+            .filter(|value| value.is_finite() && *value > 0.0)
+    };
+    let pixel_width = number(r"\\picw(\d+)");
+    let pixel_height = number(r"\\pich(\d+)");
+    let goal_width = number(r"\\picwgoal(\d+)");
+    let goal_height = number(r"\\pichgoal(\d+)");
+    let payload = group
+        .rsplit_once('}')
+        .map_or(group, |(_, after)| after);
+    let payload = Regex::new(r"\\[a-zA-Z]+-?\d* ?")
+        .expect("valid regex")
+        .replace_all(payload, "");
+    let hex: Vec<u8> = payload
+        .chars()
+        .filter(|ch| ch.is_ascii_hexdigit())
+        .map(|ch| ch as u8)
+        .collect();
+    if hex.len() < 2 {
+        return;
+    }
+    let mut bytes = Vec::with_capacity(hex.len() / 2);
+    for pair in hex.chunks_exact(2) {
+        let text = std::str::from_utf8(pair).expect("ascii hex digits");
+        if let Ok(byte) = u8::from_str_radix(text, 16) {
+            bytes.push(byte);
+        } else {
+            return;
+        }
+    }
+    let Ok(image) = image::load_from_memory(&bytes) else {
+        return;
+    };
+    let rgba = image.to_rgba8();
+    let (actual_width, actual_height) = rgba.dimensions();
+    if actual_width == 0 || actual_height == 0 {
+        return;
+    }
+    let width_pt = goal_width
+        .map(|points| points / 20.0)
+        .or_else(|| pixel_width.map(|pixels| pixels * 0.75))
+        .unwrap_or(actual_width as f32 * 0.75)
+        .clamp(24.0, 1440.0);
+    let height_pt = goal_height
+        .map(|points| points / 20.0)
+        .or_else(|| pixel_height.map(|pixels| pixels * 0.75))
+        .unwrap_or(actual_height as f32 * 0.75)
+        .clamp(20.0, 1440.0);
+    let position = document.len();
+    document.insert_element(
+        position,
+        InlineElement::Image {
+            pixel_width: actual_width,
+            pixel_height: actual_height,
+            rgba: std::sync::Arc::new(rgba.into_raw()),
+            width_pt,
+            height_pt,
+        },
+        state.style,
+    );
+}
+
 fn append_char(document: &mut Document, state: &mut RtfState, ch: char) {
     if state.skip_fallback > 0 {
         state.skip_fallback -= 1;
@@ -532,6 +671,26 @@ fn append_char(document: &mut Document, state: &mut RtfState, ch: char) {
 fn set_alignment(document: &mut Document, align: Align) {
     if let Some(paragraph) = document.paragraphs.last_mut() {
         paragraph.align = align;
+    }
+}
+
+fn recover_list_styles(document: &mut Document) {
+    for paragraph in &mut document.paragraphs {
+        let text: String = paragraph.chars.iter().map(|styled| styled.ch).collect();
+        if let Some(rest) = text.strip_prefix("•\t") {
+            paragraph.list = ListStyle::Bullet;
+            paragraph.chars.drain(..text.chars().count() - rest.chars().count());
+            continue;
+        }
+        if let Some(dot) = text.find(".\t") {
+            if dot > 0
+                && dot <= 4
+                && text[..dot].chars().all(|ch| ch.is_ascii_digit())
+            {
+                paragraph.list = ListStyle::Numbered;
+                paragraph.chars.drain(..dot + 2);
+            }
+        }
     }
 }
 
@@ -619,23 +778,59 @@ pub fn export_html(document: &Document) -> String {
             BreakBefore::None => "",
             BreakBefore::Page | BreakBefore::Section => "break-before:page;",
         };
-        body.push_str(&format!(
-            "<p style=\"text-align:{align};margin-left:{}em;margin-top:{}pt;margin-bottom:{}pt;line-height:{};{}\">",
+        let paragraph_style = format!(
+            "text-align:{align};margin-left:{}em;margin-top:{}pt;margin-bottom:{}pt;line-height:{};{}",
             paragraph.indent,
             paragraph.space_before.max(0.0),
             paragraph.space_after.max(0.0),
             paragraph.line_spacing,
             break_before,
-        ));
+        );
+        let paragraph_tag = format!("<p style=\"{paragraph_style}\">");
+        let mut paragraph_open = false;
         if let Some(marker) = document.list_marker(index) {
+            body.push_str(&paragraph_tag);
             body.push_str(&format!("{}&nbsp;&nbsp;", html_escape(&marker)));
-        }
-        if paragraph.chars.is_empty() {
-            body.push_str("<br>");
+            paragraph_open = true;
         }
         for styled in &paragraph.chars {
+            if let Some(element) = &styled.element {
+                if matches!(
+                    element,
+                    InlineElement::Table { .. }
+                        | InlineElement::Chart { .. }
+                        | InlineElement::SmartArt { .. }
+                        | InlineElement::TextBox { .. }
+                ) {
+                    if paragraph_open {
+                        body.push_str("</p>\n");
+                        paragraph_open = false;
+                    }
+                    // Keep paragraph-level layout (page breaks, spacing, alignment)
+                    // on block objects such as tables, charts, and text boxes.
+                    body.push_str(&format!(
+                        "<div style=\"{paragraph_style}\">{}</div>\n",
+                        inline_element_html(element)
+                    ));
+                    continue;
+                } else if !paragraph_open {
+                    body.push_str(&paragraph_tag);
+                    paragraph_open = true;
+                }
+                body.push_str(&inline_element_html(element));
+                continue;
+            }
+            if !paragraph_open {
+                body.push_str(&paragraph_tag);
+                paragraph_open = true;
+            }
             let s = styled.style;
             let color = format!("#{:02x}{:02x}{:02x}", s.color[0], s.color[1], s.color[2]);
+            let color = if styled.hyperlink.is_some() {
+                "#235dab".to_string()
+            } else {
+                color
+            };
             let background = s.highlight.map_or(String::new(), |c| {
                 format!("background-color:#{:02x}{:02x}{:02x};", c[0], c[1], c[2])
             });
@@ -645,7 +840,7 @@ pub fn export_html(document: &Document) -> String {
                 (false, true) => "line-through",
                 _ => "none",
             };
-            body.push_str(&format!(
+            let span = format!(
                 "<span style=\"font-family:'{}';font-size:{}pt;font-weight:{};font-style:{};text-decoration:{};color:{};{}\">{}</span>",
                 s.font.name(),
                 s.size,
@@ -655,9 +850,23 @@ pub fn export_html(document: &Document) -> String {
                 color,
                 background,
                 html_escape(&styled.ch.to_string())
-            ));
+            );
+            if let Some(url) = &styled.hyperlink {
+                body.push_str(&format!("<a href=\"{}\">{span}</a>", html_escape(url)));
+            } else {
+                body.push_str(&span);
+            }
         }
-        body.push_str("</p>\n");
+        if paragraph.chars.is_empty() {
+            if !paragraph_open {
+                body.push_str(&paragraph_tag);
+            }
+            body.push_str("<br></p>\n");
+        } else if paragraph_open {
+            body.push_str("</p>\n");
+        } else {
+            body.push('\n');
+        }
     }
     let header = if document.header.is_empty() {
         String::new()
@@ -681,7 +890,7 @@ pub fn export_html(document: &Document) -> String {
         String::new()
     };
     format!(
-        "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<title>RustWord Document</title>\n<style>@page{{size:{page_width}pt {page_height}pt;margin:{}pt {}pt {}pt {}pt}}body{{background:#eceff4;margin:0;padding:40px;font-family:'Segoe UI',sans-serif}}main{{box-sizing:border-box;display:block;width:{page_width}pt;min-height:{page_height}pt;margin:auto;background:white;padding:{}pt {}pt {}pt {}pt;column-count:{};column-gap:24pt;box-shadow:0 4px 24px #0002}}.document-header{{margin-bottom:28px;padding-bottom:8px;border-bottom:1px solid #d8dee8;color:#5a6573;font-size:10pt;column-span:all}}.document-footer{{display:flex;justify-content:space-between;margin-top:12pt;padding-top:12px;border-top:1px solid #d8dee8;color:#5a6573;font-size:10pt;column-span:all}}@media print{{body{{background:white;padding:0}}main{{box-shadow:none;margin:0}}.page-number-value{{font-size:0}}.page-number-value::after{{content:counter(page);font-size:10pt}}}}</style>\n</head>\n<body><main>\n{header}{body}{footer}</main></body>\n</html>\n",
+        "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<title>RustWord Document</title>\n<style>@page{{size:{page_width}pt {page_height}pt;margin:{}pt {}pt {}pt {}pt}}body{{background:#eceff4;margin:0;padding:40px;font-family:'Segoe UI',sans-serif}}main{{box-sizing:border-box;display:block;width:{page_width}pt;min-height:{page_height}pt;margin:auto;background:white;padding:{}pt {}pt {}pt {}pt;column-count:{};column-gap:24pt;box-shadow:0 4px 24px #0002}}.document-header{{margin-bottom:28px;padding-bottom:8px;border-bottom:1px solid #d8dee8;color:#5a6573;font-size:10pt;column-span:all}}.document-footer{{display:flex;justify-content:space-between;margin-top:12pt;padding-top:12px;border-top:1px solid #d8dee8;color:#5a6573;font-size:10pt;column-span:all}}@media print{{body{{background:white;padding:0}}main{{box-shadow:none;margin:0}}}}</style>\n</head>\n<body><main>\n{header}{body}{footer}</main></body>\n</html>\n",
         document.page_layout.margin_top,
         document.page_layout.margin_right,
         document.page_layout.margin_bottom,
@@ -701,6 +910,181 @@ fn html_escape(text: &str) -> String {
         .replace('"', "&quot;")
         .replace('\t', "&emsp;")
         .replace('\n', "<br>")
+}
+
+fn export_plain_text(document: &Document) -> String {
+    let mut output = String::new();
+    for (index, paragraph) in document.paragraphs.iter().enumerate() {
+        if index > 0 {
+            output.push('\n');
+        }
+        if let Some(marker) = document.list_marker(index) {
+            output.push_str(&marker);
+            output.push('\t');
+        }
+        for styled in &paragraph.chars {
+            if let Some(element) = &styled.element {
+                output.push_str(&element.plain_text());
+            } else {
+                output.push(styled.ch);
+            }
+        }
+    }
+    output
+}
+
+fn image_png(width: u32, height: u32, rgba: &[u8]) -> Option<Vec<u8>> {
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(4));
+    if width == 0 || height == 0 || expected != Some(rgba.len()) {
+        return None;
+    }
+    let image = image::RgbaImage::from_raw(width, height, rgba.to_vec())?;
+    let mut output = Cursor::new(Vec::new());
+    image::DynamicImage::ImageRgba8(image)
+        .write_to(&mut output, image::ImageFormat::Png)
+        .ok()?;
+    Some(output.into_inner())
+}
+
+fn inline_element_html(element: &InlineElement) -> String {
+    match element {
+        InlineElement::Image {
+            pixel_width,
+            pixel_height,
+            rgba,
+            width_pt,
+            height_pt,
+        } => image_png(*pixel_width, *pixel_height, rgba.as_slice()).map_or_else(
+            || "<span>[Image unavailable]</span>".to_string(),
+            |png| {
+                let encoded = base64::engine::general_purpose::STANDARD.encode(png);
+                format!(
+                    "<img alt=\"Inserted image\" style=\"width:{}pt;height:{}pt\" src=\"data:image/png;base64,{encoded}\">",
+                    width_pt, height_pt
+                )
+            },
+        ),
+        InlineElement::Shape {
+            kind,
+            fill,
+            width_pt,
+            height_pt,
+        } => {
+            let fill = format!("#{:02x}{:02x}{:02x}", fill[0], fill[1], fill[2]);
+            let shape = match kind {
+                crate::document::ShapeKind::Rectangle => {
+                    format!("<rect x=\"2\" y=\"2\" width=\"96\" height=\"56\" rx=\"4\" fill=\"{fill}\"/>")
+                }
+                crate::document::ShapeKind::Ellipse => {
+                    format!("<ellipse cx=\"50\" cy=\"30\" rx=\"48\" ry=\"28\" fill=\"{fill}\"/>")
+                }
+                crate::document::ShapeKind::Arrow => {
+                    format!("<path d=\"M2 20h60V2l36 28-36 28V40H2z\" fill=\"{fill}\"/>")
+                }
+            };
+            format!("<svg width=\"{width_pt}pt\" height=\"{height_pt}pt\" viewBox=\"0 0 100 60\" role=\"img\">{shape}</svg>")
+        }
+        InlineElement::Table { cells, style } => {
+            let mut table = String::from("<table style=\"border-collapse:collapse\">");
+            for (row_index, row) in cells.iter().enumerate() {
+                table.push_str("<tr>");
+                for cell in row {
+                    if row_index == 0 && *style != crate::document::TableStyle::Plain {
+                        let background = if *style == crate::document::TableStyle::Accent { "#235dab" } else { "#e2ecf9" };
+                        let color = if *style == crate::document::TableStyle::Accent { "color:white;" } else { "" };
+                        table.push_str(&format!(
+                            "<th style=\"border:1px solid #969696;padding:5px;background:{background};{color}\">{}</th>", html_escape(cell)
+                        ));
+                    } else {
+                        let background = if *style == crate::document::TableStyle::Banded && row_index % 2 == 0 { "background:#eff4fb;" } else { "" };
+                        let border = if *style == crate::document::TableStyle::Plain { "" } else { "border:1px solid #969696;" };
+                        table.push_str(&format!(
+                            "<td style=\"{border}padding:5px;{background}\">{}</td>", html_escape(cell)
+                        ));
+                    }
+                }
+                table.push_str("</tr>");
+            }
+            table.push_str("</table>");
+            table
+        }
+        InlineElement::Chart {
+            title,
+            labels,
+            values,
+            ..
+        } => {
+            let min_value = values.iter().copied().fold(0.0_f32, f32::min);
+            let max_value = values.iter().copied().fold(0.0_f32, f32::max);
+            let span = (max_value - min_value).max(1.0e-6);
+            let y_at = |value: f32| 124.0 - (value - min_value) / span * 90.0;
+            let zero_y = y_at(0.0);
+            let count = values.len().max(1) as f32;
+            let slot = (244.0 - 24.0) / count;
+            let bar_width = (slot * 0.6).clamp(1.5, 36.0);
+            let bars = values
+                .iter()
+                .enumerate()
+                .map(|(index, value)| {
+                    let x = 24.0 + index as f32 * slot + (slot - bar_width) / 2.0;
+                    let top = y_at(value.max(0.0));
+                    let bottom = y_at(value.min(0.0));
+                    let height = (bottom - top).max(0.0);
+                    let label = labels.get(index).map_or("", String::as_str);
+                    format!(
+                        "<rect x=\"{x:.2}\" y=\"{top:.2}\" width=\"{bar_width:.2}\" height=\"{height:.2}\" fill=\"#235dab\"/><text x=\"{:.2}\" y=\"138\" text-anchor=\"middle\">{}</text>",
+                        x + bar_width / 2.0,
+                        html_escape(label)
+                    )
+                })
+                .collect::<String>();
+            format!(
+                "<svg width=\"250\" height=\"150\" viewBox=\"0 0 250 150\" role=\"img\" aria-label=\"{}\"><text x=\"125\" y=\"16\" text-anchor=\"middle\">{}</text><path d=\"M18 28V124H244M18 {zero_y}H244\" fill=\"none\" stroke=\"#555\"/>{bars}</svg>",
+                html_escape(title),
+                html_escape(title)
+            )
+        }
+        InlineElement::SmartArt { title, items, layout } => {
+            let flex_direction = match layout {
+                crate::document::DiagramLayout::VerticalProcess => "column",
+                crate::document::DiagramLayout::HorizontalProcess => "row",
+                crate::document::DiagramLayout::Cycle => "row",
+            };
+            let nodes = items
+                .iter()
+                .map(|item| {
+                    format!(
+                        "<span style=\"display:inline-block;margin:4px;padding:8px 12px;border:1px solid #235dab;background:#e2ecf9;border-radius:4px\">{}</span>",
+                        html_escape(item)
+                    )
+                })
+                .collect::<String>();
+            format!("<div><strong>{}</strong><div style=\"display:flex;flex-direction:{flex_direction};flex-wrap:wrap\">{nodes}</div></div>", html_escape(title))
+        }
+        InlineElement::Equation { text } => {
+            format!("<span style=\"font-family:serif;font-size:14pt\">{}</span>", html_escape(text))
+        }
+        InlineElement::Icon { kind } => {
+            let (path, color) = match kind {
+                crate::document::IconKind::Star => {
+                    ("M50 2 61 36 97 36 68 57 79 92 50 70 21 92 32 57 3 36 39 36z", "#e7ae29")
+                }
+                crate::document::IconKind::Check => {
+                    ("M8 52 34 78 92 18", "none")
+                }
+                crate::document::IconKind::Heart => {
+                    ("M50 90 12 52C-8 26 24 2 50 30 76 2 108 26 88 52z", "#cd374b")
+                }
+            };
+            format!("<svg width=\"24\" height=\"24\" viewBox=\"0 0 100 100\" role=\"img\"><path d=\"{path}\" fill=\"{color}\" stroke=\"#235dab\" stroke-width=\"6\"/></svg>")
+        }
+        InlineElement::TextBox { text } => format!(
+            "<div style=\"display:inline-block;min-width:220px;min-height:60px;padding:8px;border:1px solid #235dab;border-radius:3px\">{}</div>",
+            html_escape(text)
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -753,6 +1137,32 @@ mod tests {
     }
 
     #[test]
+    fn rtf_round_trip_preserves_bullet_and_numbered_lists() {
+        let mut document =
+            Document::from_text("first\nsecond\nplain\nthird", TextStyle::default());
+        document.paragraphs[0].list = ListStyle::Bullet;
+        document.paragraphs[1].list = ListStyle::Numbered;
+        document.paragraphs[3].list = ListStyle::Numbered;
+        let exported = export_rtf(&document);
+        let imported = import_rtf(&exported).unwrap();
+        assert_eq!(imported.paragraphs[0].list, ListStyle::Bullet);
+        assert_eq!(imported.paragraphs[1].list, ListStyle::Numbered);
+        assert_eq!(imported.paragraphs[2].list, ListStyle::None);
+        assert_eq!(imported.paragraphs[3].list, ListStyle::Numbered);
+        assert_eq!(imported.plain_text(), "first\nsecond\nplain\nthird");
+        assert_eq!(imported.list_marker(3).as_deref(), Some("1."));
+    }
+
+    #[test]
+    fn html_page_number_is_visible_on_screen() {
+        let mut document = Document::from_text("Page", TextStyle::default());
+        document.page_numbers = true;
+        let html = export_html(&document);
+        assert!(html.contains("Page <span class=\"page-number-value\">1</span>"));
+        assert!(!html.contains("page-number-value{font-size:0}"));
+    }
+
+    #[test]
     fn html_escapes_markup() {
         let document = Document::from_text("<safe> & sound", TextStyle::default());
         let html = export_html(&document);
@@ -794,5 +1204,91 @@ mod tests {
         let mut document = Document::from_text("item", TextStyle::default());
         document.paragraphs[0].list = ListStyle::Bullet;
         assert!(export_rtf(&document).contains("\\u8226?"));
+    }
+
+    #[test]
+    fn exports_inline_elements_and_hyperlinks_without_placeholders() {
+        let mut document = Document::from_text("Open", TextStyle::default());
+        document.apply_hyperlink(0, 4, Some("https://example.com?a=1&b=2".into()));
+        document.insert_element(
+            4,
+            InlineElement::Table {
+                cells: vec![
+                    vec!["Name".into(), "Value".into()],
+                    vec!["A".into(), "1".into()],
+                ],
+            },
+            TextStyle::default(),
+        );
+
+        let html = export_html(&document);
+        assert!(html.contains("href=\"https://example.com?a=1&amp;b=2\""));
+        assert!(html.contains("<th"));
+        assert!(html.contains("Name"));
+        assert!(html.contains("</p>"));
+        assert!(html.contains("<div style=\""));
+        assert!(html.contains("<table"));
+
+        let plain_text = export_plain_text(&document);
+        assert!(plain_text.contains("Open"));
+        assert!(plain_text.contains("Name | Value"));
+        assert!(!plain_text.contains('\u{fffc}'));
+    }
+
+    #[test]
+    fn exports_embedded_images_as_html_data_uris() {
+        let mut document = Document::default();
+        document.insert_element(
+            0,
+            InlineElement::Image {
+                pixel_width: 1,
+                pixel_height: 1,
+                rgba: std::sync::Arc::new(vec![255, 0, 0, 255]),
+                width_pt: 24.0,
+                height_pt: 24.0,
+            },
+            TextStyle::default(),
+        );
+
+        assert!(export_html(&document).contains("src=\"data:image/png;base64,"));
+    }
+
+    #[test]
+    fn rtf_round_trip_preserves_embedded_images() {
+        let mut document = Document::from_text("Before after", TextStyle::default());
+        document.insert_element(
+            7,
+            InlineElement::Image {
+                pixel_width: 1,
+                pixel_height: 1,
+                rgba: std::sync::Arc::new(vec![255, 0, 0, 255]),
+                width_pt: 72.0,
+                height_pt: 36.0,
+            },
+            TextStyle::default(),
+        );
+        let exported = export_rtf(&document);
+        let imported = import_rtf(&exported).unwrap();
+        let image = imported
+            .paragraphs
+            .iter()
+            .flat_map(|paragraph| &paragraph.chars)
+            .find_map(|styled| styled.element.as_ref())
+            .expect("imported image element");
+        let InlineElement::Image {
+            pixel_width,
+            pixel_height,
+            rgba,
+            width_pt,
+            height_pt,
+        } = image
+        else {
+            panic!("expected image, found {image:?}");
+        };
+        assert_eq!((*pixel_width, *pixel_height), (1, 1));
+        assert_eq!(rgba.as_slice(), &[255, 0, 0, 255]);
+        assert!((*width_pt - 72.0).abs() < 0.1);
+        assert!((*height_pt - 36.0).abs() < 0.1);
+        assert_eq!(imported.plain_text(), "Before \u{fffc}after");
     }
 }

@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
 pub enum PageSize {
@@ -178,6 +179,144 @@ pub enum ListStyle {
 pub struct StyledChar {
     pub ch: char,
     pub style: TextStyle,
+    #[serde(default)]
+    pub hyperlink: Option<String>,
+    #[serde(default)]
+    pub element: Option<InlineElement>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum ShapeKind {
+    Rectangle,
+    Ellipse,
+    Arrow,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum IconKind {
+    Star,
+    Check,
+    Heart,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum TableStyle {
+    #[default]
+    Grid,
+    Banded,
+    Plain,
+    Accent,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum ChartKind {
+    #[default]
+    Column,
+    Bar,
+    Line,
+    Pie,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum DiagramLayout {
+    #[default]
+    VerticalProcess,
+    HorizontalProcess,
+    Cycle,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub enum InlineElement {
+    Image {
+        pixel_width: u32,
+        pixel_height: u32,
+        rgba: Arc<Vec<u8>>,
+        width_pt: f32,
+        height_pt: f32,
+    },
+    Shape {
+        kind: ShapeKind,
+        fill: [u8; 3],
+        width_pt: f32,
+        height_pt: f32,
+    },
+    Table {
+        cells: Vec<Vec<String>>,
+        #[serde(default)]
+        style: TableStyle,
+    },
+    Chart {
+        title: String,
+        labels: Vec<String>,
+        values: Vec<f32>,
+        #[serde(default)]
+        kind: ChartKind,
+        #[serde(default)]
+        colors: Vec<[u8; 3]>,
+    },
+    SmartArt {
+        title: String,
+        items: Vec<String>,
+        #[serde(default)]
+        layout: DiagramLayout,
+    },
+    Equation {
+        text: String,
+    },
+    Icon {
+        kind: IconKind,
+    },
+    TextBox {
+        text: String,
+    },
+}
+
+impl InlineElement {
+    pub fn plain_text(&self) -> String {
+        match self {
+            Self::Image { .. } => "[Image]".to_string(),
+            Self::Shape { kind, .. } => format!("[{}]", match kind {
+                ShapeKind::Rectangle => "Rectangle",
+                ShapeKind::Ellipse => "Ellipse",
+                ShapeKind::Arrow => "Arrow",
+            }),
+            Self::Table { cells, .. } => cells
+                .iter()
+                .map(|row| row.join(" | "))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            Self::Chart {
+                title,
+                labels,
+                values,
+                ..
+            } => {
+                let points = labels
+                    .iter()
+                    .zip(values)
+                    .map(|(label, value)| format!("{label}: {value}"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if points.is_empty() {
+                    format!("[Chart: {title}]")
+                } else {
+                    format!("{title}\n{points}")
+                }
+            }
+            Self::SmartArt { title, items, .. } => {
+                format!("{title}\n{}", items.join(" -> "))
+            }
+            Self::Equation { text } | Self::TextBox { text } => text.clone(),
+            Self::Icon { kind } => format!(
+                "[{} icon]",
+                match kind {
+                    IconKind::Star => "Star",
+                    IconKind::Check => "Check",
+                    IconKind::Heart => "Heart",
+                }
+            ),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -241,7 +380,15 @@ impl Document {
         document.paragraphs.clear();
         for line in text.replace("\r\n", "\n").replace('\r', "\n").split('\n') {
             document.paragraphs.push(Paragraph {
-                chars: line.chars().map(|ch| StyledChar { ch, style }).collect(),
+                chars: line
+                    .chars()
+                    .map(|ch| StyledChar {
+                        ch,
+                        style,
+                        hyperlink: None,
+                        element: None,
+                    })
+                    .collect(),
                 ..Paragraph::default()
             });
         }
@@ -341,9 +488,15 @@ impl Document {
                 }
                 _ => {
                     let (p, local) = self.location(position);
-                    self.paragraphs[p]
-                        .chars
-                        .insert(local, StyledChar { ch, style });
+                    self.paragraphs[p].chars.insert(
+                        local,
+                        StyledChar {
+                            ch,
+                            style,
+                            hyperlink: None,
+                            element: None,
+                        },
+                    );
                     position += 1;
                 }
             }
@@ -388,6 +541,63 @@ impl Document {
         }
     }
 
+    pub fn insert_element(
+        &mut self,
+        position: usize,
+        element: InlineElement,
+        style: TextStyle,
+    ) -> usize {
+        let next = self.insert_text(position, "\u{fffc}", style);
+        let (paragraph, local) = self.location(next - 1);
+        self.paragraphs[paragraph].chars[local].element = Some(element);
+        next
+    }
+
+    pub fn inline_element_at(&self, position: usize) -> Option<&InlineElement> {
+        let (paragraph, local) = self.location(position);
+        self.paragraphs
+            .get(paragraph)?
+            .chars
+            .get(local)?
+            .element
+            .as_ref()
+    }
+
+    pub fn replace_inline_element(&mut self, position: usize, element: InlineElement) -> bool {
+        let (paragraph, local) = self.location(position);
+        let Some(styled) = self
+            .paragraphs
+            .get_mut(paragraph)
+            .and_then(|paragraph| paragraph.chars.get_mut(local))
+        else {
+            return false;
+        };
+        if styled.element.is_none() {
+            return false;
+        }
+        styled.element = Some(element);
+        true
+    }
+
+    pub fn apply_hyperlink(&mut self, start: usize, end: usize, url: Option<String>) {
+        let (start, end) = ordered(start.min(self.len()), end.min(self.len()));
+        if start == end {
+            return;
+        }
+        let mut base = 0;
+        for paragraph in &mut self.paragraphs {
+            let paragraph_end = base + paragraph.chars.len();
+            let from = start.max(base).saturating_sub(base);
+            let to = end.min(paragraph_end).saturating_sub(base);
+            if from < to {
+                for styled in &mut paragraph.chars[from..to] {
+                    styled.hyperlink.clone_from(&url);
+                }
+            }
+            base = paragraph_end + 1;
+        }
+    }
+
     pub fn style_at(&self, position: usize) -> TextStyle {
         if self.is_empty() {
             return TextStyle::default();
@@ -410,8 +620,28 @@ impl Document {
 
     pub fn selected_text(&self, start: usize, end: usize) -> String {
         let (start, end) = ordered(start.min(self.len()), end.min(self.len()));
-        let all: Vec<char> = self.plain_text().chars().collect();
-        all[start..end].iter().collect()
+        let mut selected = String::new();
+        let mut position = 0;
+        for (paragraph_index, paragraph) in self.paragraphs.iter().enumerate() {
+            for styled in &paragraph.chars {
+                if position >= start && position < end {
+                    selected.push_str(
+                        &styled
+                            .element
+                            .as_ref()
+                            .map_or_else(|| styled.ch.to_string(), InlineElement::plain_text),
+                    );
+                }
+                position += 1;
+            }
+            if paragraph_index + 1 < self.paragraphs.len() {
+                if position >= start && position < end {
+                    selected.push('\n');
+                }
+                position += 1;
+            }
+        }
+        selected
     }
 
     pub fn paragraph_indices(&self, start: usize, end: usize) -> Vec<usize> {
@@ -537,6 +767,35 @@ impl Document {
                 if !c.style.size.is_finite() || c.style.size <= 0.0 {
                     c.style.size = 11.0;
                 }
+                match &mut c.element {
+                    Some(InlineElement::Image {
+                        width_pt,
+                        height_pt,
+                        ..
+                    })
+                    | Some(InlineElement::Shape {
+                        width_pt,
+                        height_pt,
+                        ..
+                    }) => {
+                        if !width_pt.is_finite() || *width_pt <= 0.0 {
+                            *width_pt = 120.0;
+                        }
+                        if !height_pt.is_finite() || *height_pt <= 0.0 {
+                            *height_pt = 80.0;
+                        }
+                        *width_pt = width_pt.clamp(24.0, 1440.0);
+                        *height_pt = height_pt.clamp(20.0, 1440.0);
+                    }
+                    Some(InlineElement::Chart { values, .. }) => {
+                        for value in values {
+                            if !value.is_finite() {
+                                *value = 0.0;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
         if let PageSize::Custom {
@@ -575,7 +834,12 @@ impl Document {
                 .last_mut()
                 .expect("document always has a paragraph")
                 .chars
-                .push(StyledChar { ch, style });
+                .push(StyledChar {
+                    ch,
+                    style,
+                    hyperlink: None,
+                    element: None,
+                });
         }
     }
 }
@@ -688,5 +952,112 @@ mod tests {
         assert_eq!(document.paragraphs[0].space_after, 0.0);
         assert_eq!(document.page_layout, PageLayout::default());
         assert_eq!(document.paragraphs[0].break_before, BreakBefore::None);
+    }
+
+    #[test]
+    fn inline_elements_keep_document_offsets_and_round_trip() {
+        let mut document = Document::from_text("start end", TextStyle::default());
+        let caret = document.insert_element(
+            6,
+            InlineElement::Table {
+                cells: vec![vec!["A".into(), "B".into()], vec!["1".into(), "2".into()]],
+            },
+            TextStyle::default(),
+        );
+
+        assert_eq!(caret, 7);
+        assert_eq!(document.len(), 10);
+        assert_eq!(document.location(6), (0, 6));
+        assert!(matches!(
+            document.paragraphs[0].chars[6].element,
+            Some(InlineElement::Table { .. })
+        ));
+
+        let encoded = serde_json::to_string(&document).unwrap();
+        let decoded: Document = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, document);
+    }
+
+    #[test]
+    fn image_elements_round_trip_and_clone_cheaply() {
+        let mut document = Document::default();
+        document.insert_element(
+            0,
+            InlineElement::Image {
+                pixel_width: 1,
+                pixel_height: 1,
+                rgba: Arc::new(vec![10, 20, 30, 255]),
+                width_pt: 48.0,
+                height_pt: 48.0,
+            },
+            TextStyle::default(),
+        );
+        let encoded = serde_json::to_string(&document).unwrap();
+        let decoded: Document = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, document);
+        let cloned = document.clone();
+        let Some(InlineElement::Image { rgba, .. }) = cloned.inline_element_at(0) else {
+            panic!("expected image element");
+        };
+        let Some(InlineElement::Image { rgba: original, .. }) = document.inline_element_at(0)
+        else {
+            panic!("expected image element");
+        };
+        assert!(Arc::ptr_eq(rgba, original), "clones should share image data");
+    }
+
+    #[test]
+    fn hyperlinks_apply_only_to_the_requested_characters() {
+        let mut document = Document::from_text("one two", TextStyle::default());
+        document.apply_hyperlink(4, 7, Some("https://example.com".into()));
+
+        assert_eq!(document.paragraphs[0].chars[3].hyperlink, None);
+        assert_eq!(
+            document.paragraphs[0].chars[4].hyperlink.as_deref(),
+            Some("https://example.com")
+        );
+        assert_eq!(
+            document.paragraphs[0].chars[6].hyperlink.as_deref(),
+            Some("https://example.com")
+        );
+    }
+
+    #[test]
+    fn sanitizes_malformed_inline_dimensions_and_chart_values() {
+        let mut document = Document::default();
+        document.insert_element(
+            0,
+            InlineElement::Shape {
+                kind: ShapeKind::Rectangle,
+                fill: [0, 0, 0],
+                width_pt: f32::INFINITY,
+                height_pt: -2.0,
+            },
+            TextStyle::default(),
+        );
+        document.insert_element(
+            1,
+            InlineElement::Chart {
+                title: "Test".into(),
+                labels: vec!["A".into()],
+                values: vec![f32::NAN],
+            },
+            TextStyle::default(),
+        );
+
+        document.sanitize();
+
+        assert!(matches!(
+            document.paragraphs[0].chars[0].element,
+            Some(InlineElement::Shape {
+                width_pt: 120.0,
+                height_pt: 80.0,
+                ..
+            })
+        ));
+        assert!(matches!(
+            document.paragraphs[0].chars[1].element,
+            Some(InlineElement::Chart { ref values, .. }) if values == &[0.0]
+        ));
     }
 }

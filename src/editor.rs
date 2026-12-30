@@ -1,9 +1,16 @@
-use crate::document::{Align, BreakBefore, Document, TextStyle, ordered};
+use crate::document::{
+    Align, BreakBefore, ChartKind, DiagramLayout, Document, IconKind, InlineElement, ShapeKind,
+    TableStyle, TextStyle, ordered,
+};
 use eframe::egui::{
     self, Align as UiAlign, Color32, FontId, Galley, Key, Modifiers, Pos2, Rect, Sense, Stroke,
     Vec2,
 };
 use std::sync::Arc;
+use std::{
+    collections::HashMap,
+    hash::{Hash, Hasher},
+};
 
 const MARGIN_X: f32 = 88.0;
 const MARGIN_Y: f32 = 82.0;
@@ -19,6 +26,8 @@ struct Glyph {
     strikethrough: bool,
     page: usize,
     line: usize,
+    hyperlink: Option<String>,
+    element: Option<InlineElement>,
 }
 
 #[derive(Clone)]
@@ -55,6 +64,8 @@ struct Item {
     galley: Arc<Galley>,
     width: f32,
     height: f32,
+    hyperlink: Option<String>,
+    element: Option<InlineElement>,
 }
 
 #[derive(Debug)]
@@ -68,6 +79,8 @@ pub enum EditorAction {
     ToggleItalic,
     ToggleUnderline,
     SelectAll,
+    OpenLink(String),
+    EditInlineElement(usize),
 }
 
 #[derive(Clone, Copy)]
@@ -212,6 +225,24 @@ impl Layout {
             self.lines[self.current_line(position)].page
         }
     }
+
+    fn hyperlink_at(&self, page: usize, point: Pos2) -> Option<String> {
+        self.glyphs
+            .iter()
+            .find(|glyph| {
+                glyph.page == page && glyph.hyperlink.is_some() && glyph.rect.contains(point)
+            })
+            .and_then(|glyph| glyph.hyperlink.clone())
+    }
+
+    fn element_at(&self, page: usize, point: Pos2) -> Option<usize> {
+        self.glyphs
+            .iter()
+            .find(|glyph| {
+                glyph.page == page && glyph.element.is_some() && glyph.rect.contains(point)
+            })
+            .map(|glyph| glyph.position)
+    }
 }
 
 fn distance_to_line(y: f32, line: &Line) -> f32 {
@@ -228,6 +259,10 @@ fn color32(rgb: [u8; 3]) -> Color32 {
     Color32::from_rgb(rgb[0], rgb[1], rgb[2])
 }
 
+fn chart_color(colors: &[[u8; 3]], index: usize, fallback: Color32) -> Color32 {
+    colors.get(index).copied().map(color32).unwrap_or(fallback)
+}
+
 pub fn font_id(style: TextStyle, zoom: f32) -> FontId {
     let variant = match (style.bold, style.italic) {
         (false, false) => "Regular",
@@ -239,6 +274,500 @@ pub fn font_id(style: TextStyle, zoom: f32) -> FontId {
         style.size * 96.0 / 72.0 * zoom,
         egui::FontFamily::Name(Arc::from(format!("{}-{variant}", style.font.name()))),
     )
+}
+
+fn inline_element_size(element: &InlineElement, galley: &Galley, zoom: f32) -> (f32, f32) {
+    let scale = 96.0 / 72.0 * zoom;
+    match element {
+        InlineElement::Image {
+            width_pt,
+            height_pt,
+            ..
+        }
+        | InlineElement::Shape {
+            width_pt,
+            height_pt,
+            ..
+        } => (width_pt.max(24.0) * scale, height_pt.max(20.0) * scale),
+        InlineElement::Table { cells, .. } => {
+            let rows = cells.len().max(1) as f32;
+            let columns = cells.iter().map(Vec::len).max().unwrap_or(1).max(1) as f32;
+            (
+                (columns * 90.0).max(180.0).min(420.0) * scale,
+                (rows * 26.0 + 2.0) * scale,
+            )
+        }
+        InlineElement::Chart { .. } => (250.0 * scale, 150.0 * scale),
+        InlineElement::SmartArt { items, layout, .. } => match layout {
+            DiagramLayout::VerticalProcess => (300.0 * scale, (items.len().max(1) as f32 * 34.0 + 24.0) * scale),
+            DiagramLayout::HorizontalProcess => ((items.len().max(1) as f32 * 105.0 + 20.0) * scale, 105.0 * scale),
+            DiagramLayout::Cycle => (300.0 * scale, 180.0 * scale),
+        },
+        InlineElement::Equation { .. } => ((galley.size().x + 8.0).max(28.0 * zoom), 28.0 * zoom),
+        InlineElement::Icon { .. } => (24.0 * scale, 24.0 * scale),
+        InlineElement::TextBox { text } => {
+            let lines = text.lines().count().max(1) as f32;
+            (220.0 * scale, (lines * 18.0 + 24.0).max(60.0) * scale)
+        }
+    }
+}
+
+fn paint_inline_element(
+    painter: &egui::Painter,
+    rect: Rect,
+    element: &InlineElement,
+    galley: &Galley,
+    zoom: f32,
+    texture_cache: &mut HashMap<u64, (egui::TextureHandle, Arc<Vec<u8>>)>,
+    ctx: &egui::Context,
+) {
+    let ink = Color32::from_rgb(35, 93, 171);
+    match element {
+        InlineElement::Image {
+            pixel_width,
+            pixel_height,
+            rgba,
+            ..
+        } => {
+            let expected = (*pixel_width as usize)
+                .checked_mul(*pixel_height as usize)
+                .and_then(|pixels| pixels.checked_mul(4));
+            if expected == Some(rgba.len()) && *pixel_width > 0 && *pixel_height > 0 {
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                pixel_width.hash(&mut hasher);
+                pixel_height.hash(&mut hasher);
+                rgba.as_ptr().hash(&mut hasher);
+                rgba.len().hash(&mut hasher);
+                let key = hasher.finish();
+                let (texture, _keep_alive) = texture_cache.entry(key).or_insert_with(|| {
+                    let image = egui::ColorImage::from_rgba_unmultiplied(
+                        [*pixel_width as usize, *pixel_height as usize],
+                        rgba.as_slice(),
+                    );
+                    (
+                        ctx.load_texture(
+                            format!("document-image-{key}"),
+                            image,
+                            egui::TextureOptions::LINEAR,
+                        ),
+                        Arc::clone(rgba),
+                    )
+                });
+                painter.image(
+                    texture.id(),
+                    rect,
+                    Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            } else {
+                painter.rect_filled(rect, 2.0, Color32::from_gray(230));
+                painter.text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "Image unavailable",
+                    FontId::proportional(11.0 * zoom),
+                    Color32::DARK_GRAY,
+                );
+            }
+        }
+        InlineElement::Shape { kind, fill, .. } => {
+            let fill = color32(*fill);
+            match kind {
+                ShapeKind::Rectangle => {
+                    painter.rect_filled(rect, 4.0, fill);
+                    painter.rect_stroke(
+                        rect,
+                        4.0,
+                        Stroke::new(1.0_f32, ink),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                ShapeKind::Ellipse => {
+                    painter.add(egui::Shape::Ellipse(egui::epaint::EllipseShape {
+                        center: rect.center(),
+                        radius: rect.size() / 2.0,
+                        fill,
+                        stroke: Stroke::new(1.0_f32, ink),
+                    }));
+                }
+                ShapeKind::Arrow => {
+                    let shaft_top = rect.center().y - rect.height() * 0.22;
+                    let shaft_bottom = rect.center().y + rect.height() * 0.22;
+                    let neck_x = rect.right() - rect.width() * 0.28;
+                    let shaft = Rect::from_min_max(
+                        Pos2::new(rect.left(), shaft_top),
+                        Pos2::new(neck_x, shaft_bottom),
+                    );
+                    painter.rect_filled(shaft, 0.0, fill);
+                    painter.add(egui::Shape::convex_polygon(
+                        vec![
+                            Pos2::new(neck_x, rect.top()),
+                            Pos2::new(rect.right(), rect.center().y),
+                            Pos2::new(neck_x, rect.bottom()),
+                        ],
+                        fill,
+                        Stroke::NONE,
+                    ));
+                    painter.add(egui::Shape::Path(
+                        egui::epaint::PathShape::closed_line(
+                            vec![
+                                Pos2::new(rect.left(), shaft_top),
+                                Pos2::new(neck_x, shaft_top),
+                                Pos2::new(neck_x, rect.top()),
+                                Pos2::new(rect.right(), rect.center().y),
+                                Pos2::new(neck_x, rect.bottom()),
+                                Pos2::new(neck_x, shaft_bottom),
+                                Pos2::new(rect.left(), shaft_bottom),
+                            ],
+                            Stroke::new(1.0_f32, ink),
+                        ),
+                    ));
+                }
+            }
+        }
+        InlineElement::Table { cells, style } => {
+            let rows = cells.len().max(1);
+            let cols = cells.iter().map(Vec::len).max().unwrap_or(1).max(1);
+            let cell_width = rect.width() / cols as f32;
+            let cell_height = rect.height() / rows as f32;
+            painter.rect_filled(rect, 0.0, Color32::WHITE);
+            for row in 0..rows {
+                for col in 0..cols {
+                    let cell = Rect::from_min_size(
+                        Pos2::new(
+                            rect.left() + col as f32 * cell_width,
+                            rect.top() + row as f32 * cell_height,
+                        ),
+                        Vec2::new(cell_width, cell_height),
+                    );
+                    let fill = match style {
+                        TableStyle::Grid if row == 0 => Some(Color32::from_rgb(226, 236, 249)),
+                        TableStyle::Banded if row % 2 == 0 => Some(Color32::from_rgb(239, 244, 251)),
+                        TableStyle::Accent if row == 0 => Some(ink),
+                        _ => None,
+                    };
+                    if let Some(fill) = fill {
+                        painter.rect_filled(cell, 0.0, fill);
+                    }
+                    if *style != TableStyle::Plain {
+                        painter.rect_stroke(cell, 0.0, Stroke::new(1.0_f32, Color32::from_gray(150)), egui::StrokeKind::Inside);
+                    }
+                    if let Some(text) = cells.get(row).and_then(|cells| cells.get(col)) {
+                        painter.with_clip_rect(cell.shrink(1.0)).text(
+                            cell.center(),
+                            egui::Align2::CENTER_CENTER,
+                            text,
+                            FontId::proportional(10.0 * zoom),
+                            if *style == TableStyle::Accent && row == 0 { Color32::WHITE } else { Color32::from_gray(35) },
+                        );
+                    }
+                }
+            }
+        }
+        InlineElement::Chart {
+            title,
+            labels,
+            values,
+            kind,
+            colors,
+        } => {
+            painter.text(
+                Pos2::new(rect.center().x, rect.top() + 8.0 * zoom),
+                egui::Align2::CENTER_TOP,
+                title,
+                FontId::proportional(12.0 * zoom),
+                Color32::from_gray(35),
+            );
+            let chart = Rect::from_min_max(Pos2::new(rect.left() + 20.0 * zoom, rect.top() + 30.0 * zoom), Pos2::new(rect.right() - 8.0 * zoom, rect.bottom() - 20.0 * zoom));
+            let max_value = values.iter().copied().map(f32::abs).fold(0.0, f32::max).max(f32::EPSILON);
+            match kind {
+                ChartKind::Column | ChartKind::Bar => {
+                    let count = values.len().max(1);
+                    let slot = if *kind == ChartKind::Column { chart.width() / count as f32 } else { chart.height() / count as f32 };
+                    for (index, value) in values.iter().enumerate() {
+                        let (bar, label_pos, align) = if *kind == ChartKind::Column {
+                            let h = value.abs() / max_value * chart.height();
+                            (Rect::from_min_max(Pos2::new(chart.left() + index as f32 * slot + slot * 0.2, chart.bottom() - h), Pos2::new(chart.left() + (index as f32 + 1.0) * slot - slot * 0.2, chart.bottom())), Pos2::new(chart.left() + (index as f32 + 0.5) * slot, chart.bottom() + 2.0 * zoom), egui::Align2::CENTER_TOP)
+                        } else {
+                            let w = value.abs() / max_value * chart.width();
+                            (Rect::from_min_max(Pos2::new(chart.left(), chart.top() + index as f32 * slot + slot * 0.2), Pos2::new(chart.left() + w, chart.top() + (index as f32 + 1.0) * slot - slot * 0.2)), Pos2::new(chart.left() + w + 3.0 * zoom, chart.top() + (index as f32 + 0.5) * slot), egui::Align2::LEFT_CENTER)
+                        };
+                        painter.rect_filled(bar, 2.0, chart_color(colors, index, ink));
+                        if let Some(label) = labels.get(index) { painter.text(label_pos, align, label, FontId::proportional(9.0 * zoom), Color32::DARK_GRAY); }
+                    }
+                }
+                ChartKind::Line => {
+                    let points: Vec<Pos2> = values.iter().enumerate().map(|(i, value)| Pos2::new(chart.left() + (i as f32 + 0.5) * chart.width() / values.len().max(1) as f32, chart.bottom() - value.abs() / max_value * chart.height())).collect();
+                    for (i, pair) in points.windows(2).enumerate() { painter.line_segment([pair[0], pair[1]], Stroke::new(2.0 * zoom, chart_color(colors, i, ink))); }
+                    for (i, point) in points.iter().enumerate() { let color = chart_color(colors, i, ink); painter.circle_filled(*point, 3.0 * zoom, color); if let Some(label) = labels.get(i) { painter.text(Pos2::new(point.x, chart.bottom() + 2.0 * zoom), egui::Align2::CENTER_TOP, label, FontId::proportional(9.0 * zoom), color); } }
+                }
+                ChartKind::Pie => {
+                    let total: f32 = values.iter().map(|v| v.abs()).sum::<f32>().max(f32::EPSILON);
+                    let center = chart.center(); let radius = chart.height().min(chart.width()) * 0.42;
+                    let mut angle = -std::f32::consts::FRAC_PI_2;
+                    for (i, value) in values.iter().enumerate() { let next = angle + std::f32::consts::TAU * value.abs() / total; let mut vertices = vec![center]; for step in 0..=16 { let a = angle + (next-angle) * step as f32 / 16.0; vertices.push(Pos2::new(center.x + radius*a.cos(), center.y + radius*a.sin())); } painter.add(egui::Shape::convex_polygon(vertices, chart_color(colors, i, ink), Stroke::new(1.0_f32, Color32::WHITE))); angle = next; }
+                    let legend_x = center.x + radius + 7.0 * zoom;
+                    let legend_y = rect.top() + 29.0 * zoom;
+                    let shown = values.len().min(7);
+                    let row_height = (rect.height() - 34.0 * zoom) / (shown + usize::from(values.len() > shown)).max(1) as f32;
+                    for (index, value) in values.iter().take(shown).enumerate() {
+                        let y = legend_y + index as f32 * row_height;
+                        let color = chart_color(colors, index, ink);
+                        painter.rect_filled(
+                            Rect::from_min_size(Pos2::new(legend_x, y + 1.0 * zoom), Vec2::splat(8.0 * zoom)),
+                            1.0,
+                            color,
+                        );
+                        let label = labels.get(index).map_or("", String::as_str);
+                        painter.text(
+                            Pos2::new(legend_x + 12.0 * zoom, y),
+                            egui::Align2::LEFT_TOP,
+                            format!("{label}: {value}"),
+                            FontId::proportional(8.5 * zoom),
+                            Color32::from_gray(45),
+                        );
+                    }
+                    if values.len() > shown {
+                        painter.text(
+                            Pos2::new(legend_x + 12.0 * zoom, legend_y + shown as f32 * row_height),
+                            egui::Align2::LEFT_TOP,
+                            format!("+{} more", values.len() - shown),
+                            FontId::proportional(8.0 * zoom),
+                            Color32::DARK_GRAY,
+                        );
+                    }
+                }
+            }
+        }
+        InlineElement::SmartArt { title, items, layout } => {
+            painter.text(
+                Pos2::new(rect.center().x, rect.top() + 4.0 * zoom),
+                egui::Align2::CENTER_TOP,
+                title,
+                FontId::proportional(11.0 * zoom),
+                Color32::DARK_GRAY,
+            );
+            let row_height = 28.0 * zoom;
+            let gap = 6.0 * zoom;
+            let top = rect.top() + 22.0 * zoom;
+            let left = rect.left() + 10.0 * zoom;
+            let item_width = (rect.width() - 20.0 * zoom).max(20.0);
+            let center = rect.center();
+            let mut cycle_items = Vec::with_capacity(items.len());
+            for (index, label) in items.iter().enumerate() {
+                let item = match layout {
+                    DiagramLayout::VerticalProcess => Rect::from_min_size(Pos2::new(left, top + index as f32 * (row_height + gap)), Vec2::new(item_width, row_height)),
+                    DiagramLayout::HorizontalProcess => {
+                        let width = (rect.width() - 20.0 * zoom - gap * (items.len().saturating_sub(1)) as f32) / items.len().max(1) as f32;
+                        Rect::from_min_size(Pos2::new(rect.left() + 10.0 * zoom + index as f32 * (width + gap), rect.top() + 40.0 * zoom), Vec2::new(width.max(25.0), row_height))
+                    }
+                    DiagramLayout::Cycle => {
+                        let angle = -std::f32::consts::FRAC_PI_2 + index as f32 * std::f32::consts::TAU / items.len().max(1) as f32;
+                        Rect::from_center_size(Pos2::new(center.x + angle.cos() * rect.width() * 0.30, center.y + 12.0 * zoom + angle.sin() * rect.height() * 0.28), Vec2::new((rect.width() * 0.30).min(100.0 * zoom).max(48.0 * zoom), row_height))
+                    }
+                };
+                if *layout == DiagramLayout::Cycle {
+                    cycle_items.push(item);
+                }
+                painter.rect_filled(item, 4.0, Color32::from_rgb(226, 236, 249));
+                painter.rect_stroke(
+                    item,
+                    4.0,
+                    Stroke::new(1.0_f32, ink),
+                    egui::StrokeKind::Inside,
+                );
+                painter.text(
+                    item.center(),
+                    egui::Align2::CENTER_CENTER,
+                    label,
+                    FontId::proportional(10.0 * zoom),
+                    Color32::from_gray(35),
+                );
+                if *layout == DiagramLayout::VerticalProcess && index + 1 < items.len() {
+                    let from = Pos2::new(item.center().x, item.bottom());
+                    let to = Pos2::new(item.center().x, item.bottom() + gap);
+                    painter.line_segment([from, to], Stroke::new(1.5_f32, ink));
+                    painter.add(egui::Shape::convex_polygon(
+                        vec![
+                            Pos2::new(to.x - 3.5 * zoom, to.y - 3.0 * zoom),
+                            Pos2::new(to.x + 3.5 * zoom, to.y - 3.0 * zoom),
+                            to,
+                        ],
+                        ink,
+                        Stroke::NONE,
+                    ));
+                } else if *layout == DiagramLayout::HorizontalProcess && index + 1 < items.len() {
+                    let from = Pos2::new(item.right(), item.center().y);
+                    let to = Pos2::new(from.x + gap, from.y);
+                    painter.line_segment([from, to], Stroke::new(1.5_f32, ink));
+                    painter.add(egui::Shape::convex_polygon(vec![Pos2::new(to.x - 3.0 * zoom, to.y - 3.0 * zoom), Pos2::new(to.x - 3.0 * zoom, to.y + 3.0 * zoom), to], ink, Stroke::NONE));
+                }
+            }
+            if *layout == DiagramLayout::Cycle && cycle_items.len() > 1 {
+                for index in 0..cycle_items.len() {
+                    let from = cycle_items[index];
+                    let to = cycle_items[(index + 1) % cycle_items.len()];
+                    let direction = to.center() - from.center();
+                    let length = direction.length().max(1.0);
+                    let unit = direction / length;
+                    let edge_distance = |node: Rect, ray: Vec2| {
+                        let half = node.size() * 0.5;
+                        (half.x / ray.x.abs().max(0.001))
+                            .min(half.y / ray.y.abs().max(0.001))
+                    };
+                    let start = from.center() + unit * (edge_distance(from, unit) + 1.5 * zoom);
+                    let end = to.center() - unit * (edge_distance(to, unit) - 4.0 * zoom);
+                    let normal = Vec2::new(-unit.y, unit.x);
+                    let bend = (length * 0.18).min(28.0 * zoom);
+                    let control_a = start + unit * (length * 0.32) + normal * bend;
+                    let control_b = end - unit * (length * 0.32) + normal * bend;
+                    let mut points = Vec::with_capacity(17);
+                    for step in 0..=16 {
+                        let t = step as f32 / 16.0;
+                        let u = 1.0 - t;
+                        let point = start.to_vec2() * (u * u * u)
+                            + control_a.to_vec2() * (3.0 * u * u * t)
+                            + control_b.to_vec2() * (3.0 * u * t * t)
+                            + end.to_vec2() * (t * t * t);
+                        points.push(Pos2::new(point.x, point.y));
+                    }
+                    painter.add(egui::Shape::line(points.clone(), Stroke::new(1.8 * zoom, ink)));
+                    if let Some(tip) = points.last().copied() {
+                        let tangent = (tip - points[points.len() - 2]).normalized();
+                        let back = tip - tangent * (8.0 * zoom);
+                        let wing = Vec2::new(-tangent.y, tangent.x) * (4.0 * zoom);
+                        painter.add(egui::Shape::convex_polygon(
+                            vec![tip, back + wing, back - wing],
+                            ink,
+                            Stroke::NONE,
+                        ));
+                    }
+                }
+                // Paint the nodes after the connectors so arrow strokes stay outside.
+                for (item, label) in cycle_items.iter().zip(items) {
+                    painter.rect_filled(*item, 4.0, Color32::from_rgb(226, 236, 249));
+                    painter.rect_stroke(*item, 4.0, Stroke::new(1.0_f32, ink), egui::StrokeKind::Inside);
+                    painter.text(item.center(), egui::Align2::CENTER_CENTER, label, FontId::proportional(10.0 * zoom), Color32::from_gray(35));
+                }
+            }
+        }
+        InlineElement::Equation { .. } => {
+            let position = Pos2::new(
+                rect.left() + 4.0 * zoom,
+                rect.center().y - galley.size().y / 2.0,
+            );
+            painter.galley(position, Arc::new(galley.clone()), ink);
+        }
+        InlineElement::Icon { kind } => match kind {
+            IconKind::Star => {
+                let size = rect.width().min(rect.height());
+                let points: Vec<Pos2> = (0..10)
+                    .map(|index| {
+                        let angle = -std::f32::consts::FRAC_PI_2
+                            + index as f32 * std::f32::consts::PI / 5.0;
+                        let radius = if index % 2 == 0 {
+                            size * 0.48
+                        } else {
+                            size * 0.21
+                        };
+                        rect.center() + Vec2::angled(angle) * radius
+                    })
+                    .collect();
+                let fill = Color32::from_rgb(245, 190, 45);
+                let mut mesh = egui::Mesh::default();
+                mesh.colored_vertex(rect.center(), fill);
+                for point in &points {
+                    mesh.colored_vertex(*point, fill);
+                }
+                for index in 0..points.len() as u32 {
+                    mesh.add_triangle(0, 1 + index, 1 + (index + 1) % points.len() as u32);
+                }
+                painter.add(egui::Shape::mesh(mesh));
+                painter.add(egui::Shape::Path(
+                    egui::epaint::PathShape::closed_line(
+                        points,
+                        Stroke::new(1.0_f32, Color32::from_rgb(180, 125, 25)),
+                    ),
+                ));
+            }
+            IconKind::Check => {
+                painter.line_segment(
+                    [
+                        Pos2::new(rect.left() + rect.width() * 0.15, rect.center().y),
+                        Pos2::new(
+                            rect.left() + rect.width() * 0.42,
+                            rect.bottom() - rect.height() * 0.15,
+                        ),
+                    ],
+                    Stroke::new(3.0 * zoom, Color32::from_rgb(35, 150, 90)),
+                );
+                painter.line_segment(
+                    [
+                        Pos2::new(
+                            rect.left() + rect.width() * 0.42,
+                            rect.bottom() - rect.height() * 0.15,
+                        ),
+                        Pos2::new(
+                            rect.right() - rect.width() * 0.1,
+                            rect.top() + rect.height() * 0.12,
+                        ),
+                    ],
+                    Stroke::new(3.0 * zoom, Color32::from_rgb(35, 150, 90)),
+                );
+            }
+            IconKind::Heart => {
+                let red = Color32::from_rgb(205, 55, 75);
+                let radius = rect.width().min(rect.height()) * 0.24;
+                painter.circle_filled(
+                    Pos2::new(
+                        rect.center().x - radius * 0.65,
+                        rect.center().y - radius * 0.3,
+                    ),
+                    radius,
+                    red,
+                );
+                painter.circle_filled(
+                    Pos2::new(
+                        rect.center().x + radius * 0.65,
+                        rect.center().y - radius * 0.3,
+                    ),
+                    radius,
+                    red,
+                );
+                painter.add(egui::Shape::convex_polygon(
+                    vec![
+                        Pos2::new(
+                            rect.left() + rect.width() * 0.12,
+                            rect.center().y - radius * 0.1,
+                        ),
+                        Pos2::new(
+                            rect.right() - rect.width() * 0.12,
+                            rect.center().y - radius * 0.1,
+                        ),
+                        Pos2::new(rect.center().x, rect.bottom() - rect.height() * 0.08),
+                    ],
+                    red,
+                    Stroke::NONE,
+                ));
+            }
+        },
+        InlineElement::TextBox { text } => {
+            painter.rect_filled(rect, 3.0, Color32::WHITE);
+            painter.rect_stroke(
+                rect,
+                3.0,
+                Stroke::new(1.0_f32, ink),
+                egui::StrokeKind::Inside,
+            );
+            painter.with_clip_rect(rect.shrink(1.0)).text(
+                rect.shrink(8.0 * zoom).left_top(),
+                egui::Align2::LEFT_TOP,
+                text,
+                FontId::proportional(11.0 * zoom),
+                Color32::from_gray(35),
+            );
+        }
+    }
 }
 
 fn build_layout(ui: &mut egui::Ui, document: &Document, zoom: f32) -> Layout {
@@ -268,7 +797,12 @@ fn build_layout(ui: &mut egui::Ui, document: &Document, zoom: f32) -> Layout {
         let mut y = margin_top;
 
         for (paragraph_index, paragraph) in document.paragraphs.iter().enumerate() {
-            if paragraph_index > 0 && paragraph.break_before != BreakBefore::None {
+            if paragraph.break_before == BreakBefore::Page {
+                page += 1;
+                column = 0;
+                y = margin_top;
+            } else if paragraph.break_before == BreakBefore::Section {
+                // A section boundary starts a fresh page and resets section flow.
                 page += 1;
                 column = 0;
                 y = margin_top;
@@ -298,17 +832,39 @@ fn build_layout(ui: &mut egui::Ui, document: &Document, zoom: f32) -> Layout {
             let mut items = Vec::new();
             for (local, styled) in paragraph.chars.iter().enumerate() {
                 let id = font_id(styled.style, zoom);
-                let display = match styled.ch {
-                    '\t' => "    ".to_string(),
-                    ch => ch.to_string(),
+                let element = styled.element.clone();
+                let display = match (&element, styled.ch) {
+                    (Some(InlineElement::Equation { text }), _) => text.clone(),
+                    (Some(_), _) => String::new(),
+                    (None, '\t') => "    ".to_string(),
+                    (None, ch) => ch.to_string(),
                 };
-                let galley = fonts.layout_no_wrap(display, id.clone(), color32(styled.style.color));
+                let link_color = Color32::from_rgb(35, 93, 171);
+                let galley = fonts.layout_no_wrap(
+                    display,
+                    id.clone(),
+                    if styled.hyperlink.is_some() {
+                        link_color
+                    } else {
+                        color32(styled.style.color)
+                    },
+                );
                 let width = if styled.ch == '\t' {
                     galley.size().x.max(24.0 * zoom)
                 } else {
                     galley.size().x
                 };
-                let height = (styled.style.size * 96.0 / 72.0 * zoom * 1.18).max(galley.size().y);
+                let base_height =
+                    (styled.style.size * 96.0 / 72.0 * zoom * 1.18).max(galley.size().y);
+                let (mut width, mut height) = element
+                    .as_ref()
+                    .map(|element| inline_element_size(element, &galley, zoom))
+                    .unwrap_or((width, base_height));
+                if element.is_some() && width > available {
+                    let fit = (available / width).max(0.05);
+                    width *= fit;
+                    height *= fit;
+                }
                 items.push(Item {
                     position: paragraph_start + local,
                     ch: styled.ch,
@@ -316,6 +872,8 @@ fn build_layout(ui: &mut egui::Ui, document: &Document, zoom: f32) -> Layout {
                     galley,
                     width,
                     height,
+                    hyperlink: styled.hyperlink.clone(),
+                    element,
                 });
             }
 
@@ -442,11 +1000,18 @@ fn build_layout(ui: &mut egui::Ui, document: &Document, zoom: f32) -> Layout {
                         strikethrough: false,
                         page,
                         line: line_index,
+                        hyperlink: None,
+                        element: None,
                     });
                 }
                 let mut x = left;
                 for item in line_items {
-                    let item_height = item.galley.size().y;
+                    let is_element = item.element.is_some();
+                    let item_height = if is_element {
+                        item.height
+                    } else {
+                        item.galley.size().y
+                    };
                     let rect = Rect::from_min_size(
                         Pos2::new(x, y + (line_height - item_height) / 2.0),
                         Vec2::new(item.width, item_height),
@@ -454,13 +1019,19 @@ fn build_layout(ui: &mut egui::Ui, document: &Document, zoom: f32) -> Layout {
                     glyphs.push(Glyph {
                         position: item.position,
                         rect,
-                        color: color32(item.style.color),
+                        color: if item.hyperlink.is_some() {
+                            Color32::from_rgb(35, 93, 171)
+                        } else {
+                            color32(item.style.color)
+                        },
                         highlight: item.style.highlight.map(color32),
                         galley: item.galley,
-                        underline: item.style.underline,
+                        underline: item.style.underline || item.hyperlink.is_some(),
                         strikethrough: item.style.strikethrough,
                         page,
                         line: line_index,
+                        hyperlink: item.hyperlink,
+                        element: item.element,
                     });
                     x += item.width;
                 }
@@ -500,6 +1071,7 @@ fn advance_flow_column(
     *y = margin_top;
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn show(
     ui: &mut egui::Ui,
     document: &Document,
@@ -507,6 +1079,8 @@ pub fn show(
     anchor: Option<usize>,
     zoom: f32,
     cursor_move: Option<CursorMove>,
+    texture_cache: &mut HashMap<u64, (egui::TextureHandle, Arc<Vec<u8>>)>,
+    request_focus: bool,
 ) -> EditorResult {
     let layout = build_layout(ui, document, zoom);
     let mut actions = Vec::new();
@@ -529,8 +1103,9 @@ pub fn show(
     let has_selection = selection.0 != selection.1;
     let mut focused = false;
     let mut caret_screen_rect = None;
+    let mut focused_page_rect = None;
 
-    egui::ScrollArea::vertical()
+    egui::ScrollArea::both()
         .id_salt("document-scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
@@ -547,7 +1122,10 @@ pub fn show(
                         );
                         let moved_here = move_target
                             .is_some_and(|position| layout.page_for_position(position) == page);
-                        if moved_here {
+                        let should_focus = moved_here
+                            || (request_focus
+                                && layout.page_for_position(move_target.unwrap_or(caret)) == page);
+                        if should_focus {
                             response.request_focus();
                         }
                         if response.has_focus() {
@@ -562,7 +1140,10 @@ pub fn show(
                                 );
                             });
                         }
-                        focused |= response.has_focus() || moved_here;
+                        if response.has_focus() || should_focus {
+                            focused = true;
+                            focused_page_rect = Some(rect);
+                        }
                         let painter = ui.painter_at(rect);
                         painter.rect_filled(
                             rect.translate(Vec2::new(0.0, 5.0)),
@@ -685,9 +1266,26 @@ pub fn show(
                             }
                         }
                         for glyph in layout.glyphs.iter().filter(|glyph| glyph.page == page) {
-                            let position = origin + glyph.rect.min.to_vec2();
-                            painter.galley(position, glyph.galley.clone(), glyph.color);
-                            if glyph.underline || glyph.strikethrough {
+                            let screen_rect = glyph.rect.translate(origin.to_vec2());
+                            if let Some(element) = &glyph.element {
+                                paint_inline_element(
+                                    &painter,
+                                    screen_rect,
+                                    element,
+                                    &glyph.galley,
+                                    zoom,
+                                    texture_cache,
+                                    ui.ctx(),
+                                );
+                            } else {
+                                painter.galley(
+                                    origin + glyph.rect.min.to_vec2(),
+                                    glyph.galley.clone(),
+                                    glyph.color,
+                                );
+                            }
+                            if glyph.element.is_none() && (glyph.underline || glyph.strikethrough)
+                            {
                                 let underline_y = origin.y + glyph.rect.bottom() - 1.5 * zoom;
                                 let strike_y = origin.y + glyph.rect.center().y;
                                 if glyph.underline {
@@ -729,12 +1327,23 @@ pub fn show(
 
                         if response.double_clicked() {
                             if let Some(pointer) = response.interact_pointer_pos() {
-                                let position = layout.position_at(page, pointer - origin);
-                                let (start, end) = document.word_bounds(position);
+                                let local = pointer - origin;
+                                let (start, end, element_position) = if let Some(position) =
+                                    layout.element_at(page, Pos2::new(local.x, local.y))
+                                {
+                                    (position, position + 1, Some(position))
+                                } else {
+                                    let position = layout.position_at(page, local);
+                                    let (start, end) = document.word_bounds(position);
+                                    (start, end, None)
+                                };
                                 actions.push(EditorAction::Selection {
                                     caret: end,
                                     anchor: Some(start),
                                 });
+                                if let Some(position) = element_position {
+                                    actions.push(EditorAction::EditInlineElement(position));
+                                }
                                 response.request_focus();
                             }
                         } else if response.drag_started() {
@@ -757,17 +1366,41 @@ pub fn show(
                             }
                         } else if response.clicked() {
                             if let Some(pointer) = response.interact_pointer_pos() {
-                                let position = layout.position_at(page, pointer - origin);
-                                let new_anchor = if ui.input(|input| input.modifiers.shift) {
-                                    Some(anchor.unwrap_or(caret))
+                                let open_link = ui.input(|input| input.modifiers.command);
+                                let link = if open_link {
+                                    layout.hyperlink_at(
+                                        page,
+                                        Pos2::new(pointer.x - origin.x, pointer.y - origin.y),
+                                    )
                                 } else {
                                     None
                                 };
-                                actions.push(EditorAction::Selection {
-                                    caret: position,
-                                    anchor: new_anchor,
-                                });
-                                response.request_focus();
+                                if let Some(url) = link {
+                                    actions.push(EditorAction::OpenLink(url));
+                                } else if let Some(position) = layout.element_at(
+                                    page,
+                                    Pos2::new(pointer.x - origin.x, pointer.y - origin.y),
+                                ) {
+                                    // Select inline objects as a single document unit so the
+                                    // Insert ribbon can edit or delete them after one click.
+                                    actions.push(EditorAction::Selection {
+                                        caret: position + 1,
+                                        anchor: Some(position),
+                                    });
+                                    response.request_focus();
+                                } else {
+                                    let position = layout.position_at(page, pointer - origin);
+                                    let new_anchor = if ui.input(|input| input.modifiers.shift) {
+                                        Some(anchor.unwrap_or(caret))
+                                    } else {
+                                        None
+                                    };
+                                    actions.push(EditorAction::Selection {
+                                        caret: position,
+                                        anchor: new_anchor,
+                                    });
+                                    response.request_focus();
+                                }
                             }
                         }
                     },
@@ -776,11 +1409,20 @@ pub fn show(
             }
         });
 
-    if focused {
+    if focused && request_focus {
+        if let Some(cursor_rect) = caret_screen_rect {
+            let rect = focused_page_rect.unwrap_or(cursor_rect);
+            ui.ctx().output_mut(|output| {
+                output.ime = Some(egui::output::IMEOutput { rect, cursor_rect });
+            });
+        }
         let events = ui.input(|input| input.events.clone());
         for event in events {
             match event {
                 egui::Event::Paste(text) => actions.push(EditorAction::Insert(text)),
+                egui::Event::Ime(egui::ImeEvent::Commit(text)) => {
+                    actions.push(EditorAction::Insert(text));
+                }
                 egui::Event::Text(text) => {
                     if !text
                         .chars()
@@ -901,6 +1543,147 @@ mod tests {
                     });
                 assert_eq!(first_page_columns.len(), 2);
                 assert!(layout.lines.iter().any(|line| line.page > 0));
+            });
+        });
+    }
+
+    #[test]
+    fn inline_elements_are_laid_out_at_their_full_requested_size() {
+        let context = egui::Context::default();
+        context.set_fonts(crate::fonts::load_fonts());
+        let _ = context.run(Default::default(), |context| {
+            egui::CentralPanel::default().show(context, |ui| {
+                let mut document = Document::from_text("before after", TextStyle::default());
+                document.insert_element(
+                    7,
+                    InlineElement::Shape {
+                        kind: ShapeKind::Rectangle,
+                        fill: [10, 20, 30],
+                        width_pt: 120.0,
+                        height_pt: 56.0,
+                    },
+                    TextStyle::default(),
+                );
+                let layout = build_layout(ui, &document, 1.0);
+                let glyph = layout
+                    .glyphs
+                    .iter()
+                    .find(|glyph| glyph.position == 7)
+                    .expect("shape glyph");
+                let scale = 96.0 / 72.0;
+                assert!((glyph.rect.width() - 120.0 * scale).abs() < 0.5);
+                assert!((glyph.rect.height() - 56.0 * scale).abs() < 0.5);
+                assert!(
+                    layout.lines[0].height >= 56.0 * scale,
+                    "the line should reserve the full element height"
+                );
+                let center = glyph.rect.center();
+                assert_eq!(layout.element_at(0, center), Some(7));
+                assert_eq!(layout.element_at(0, Pos2::new(1.0, 1.0)), None);
+            });
+        });
+    }
+
+    #[test]
+    fn image_glyphs_are_painted_with_unit_uvs() {
+        let context = egui::Context::default();
+        context.set_fonts(crate::fonts::load_fonts());
+        let mut document = Document::from_text("x", TextStyle::default());
+        document.insert_element(
+            1,
+            InlineElement::Image {
+                pixel_width: 2,
+                pixel_height: 2,
+                rgba: Arc::new([255, 0, 0, 255].repeat(4)),
+                width_pt: 120.0,
+                height_pt: 80.0,
+            },
+            TextStyle::default(),
+        );
+        let mut cache = HashMap::new();
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 800.0)));
+        let full = context.run(raw, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                show(ui, &document, 0, None, 1.0, None, &mut cache, false);
+            });
+        });
+        let mut image_meshes = 0;
+        for clipped in &full.shapes {
+            let egui::Shape::Mesh(mesh) = &clipped.shape else {
+                continue;
+            };
+            if mesh.texture_id == egui::TextureId::Managed(0) {
+                continue;
+            }
+            image_meshes += 1;
+            assert!(mesh.is_valid(), "the image mesh should be valid");
+            for vertex in &mesh.vertices {
+                assert!(
+                    vertex.uv.x.is_finite()
+                        && vertex.uv.y.is_finite()
+                        && (0.0..=1.0).contains(&vertex.uv.x)
+                        && (0.0..=1.0).contains(&vertex.uv.y),
+                    "image UVs must stay inside the texture: {:?}",
+                    vertex.uv
+                );
+            }
+            for expected in [0.0_f32, 1.0_f32] {
+                assert!(
+                    mesh.vertices.iter().any(|vertex| (vertex.uv.x - expected).abs() < 1e-6),
+                    "the image quad should span the full texture horizontally"
+                );
+                assert!(
+                    mesh.vertices.iter().any(|vertex| (vertex.uv.y - expected).abs() < 1e-6),
+                    "the image quad should span the full texture vertically"
+                );
+            }
+        }
+        assert_eq!(image_meshes, 1, "the image should paint one textured quad");
+    }
+
+    #[test]
+    fn wide_inline_elements_shrink_to_fit_the_text_column() {
+        let context = egui::Context::default();
+        context.set_fonts(crate::fonts::load_fonts());
+        let _ = context.run(Default::default(), |context| {
+            egui::CentralPanel::default().show(context, |ui| {
+                let mut document = Document::from_text("a", TextStyle::default());
+                document.insert_element(
+                    1,
+                    InlineElement::Shape {
+                        kind: ShapeKind::Rectangle,
+                        fill: [10, 20, 30],
+                        width_pt: 1440.0,
+                        height_pt: 720.0,
+                    },
+                    TextStyle::default(),
+                );
+                let layout = build_layout(ui, &document, 1.0);
+                let glyph = layout
+                    .glyphs
+                    .iter()
+                    .find(|glyph| glyph.position == 1)
+                    .expect("shape glyph");
+                let column_width =
+                    layout.width - layout.margin_left - layout.margin_right;
+                assert!(glyph.rect.width() <= column_width + 0.5);
+                assert!((glyph.rect.width() / glyph.rect.height() - 2.0).abs() < 0.01);
+            });
+        });
+    }
+
+    #[test]
+    fn a_break_before_the_first_paragraph_is_honoured() {
+        let context = egui::Context::default();
+        context.set_fonts(crate::fonts::load_fonts());
+        let _ = context.run(Default::default(), |context| {
+            egui::CentralPanel::default().show(context, |ui| {
+                let mut document = Document::from_text("Content", TextStyle::default());
+                document.paragraphs[0].break_before = BreakBefore::Page;
+                let layout = build_layout(ui, &document, 1.0);
+                assert_eq!(layout.lines[0].page, 1);
+                assert_eq!(layout.pages, 2);
             });
         });
     }
