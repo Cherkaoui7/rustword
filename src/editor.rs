@@ -1,6 +1,6 @@
 use crate::document::{
-    Align, BreakBefore, ChartKind, DiagramLayout, Document, IconKind, InlineElement, ShapeKind,
-    TableStyle, TextStyle, ordered,
+    Align, BreakBefore, ChangeMark, ChartKind, DiagramLayout, Document, IconKind, InlineElement,
+    ShapeKind, TableStyle, TextStyle, ordered,
 };
 use eframe::egui::{
     self, Align as UiAlign, Color32, FontId, Galley, Key, Modifiers, Pos2, Rect, Sense, Stroke,
@@ -28,6 +28,7 @@ struct Glyph {
     line: usize,
     hyperlink: Option<String>,
     element: Option<InlineElement>,
+    commented: bool,
 }
 
 #[derive(Clone)]
@@ -66,6 +67,7 @@ struct Item {
     height: f32,
     hyperlink: Option<String>,
     element: Option<InlineElement>,
+    change: Option<ChangeMark>,
 }
 
 #[derive(Debug)]
@@ -81,6 +83,17 @@ pub enum EditorAction {
     SelectAll,
     OpenLink(String),
     EditInlineElement(usize),
+    EditTableCell { position: usize, row: usize, column: usize, value: String },
+    StartTableResize(usize),
+    ResizeTable { position: usize, cell_width_pt: f32, row_height_pt: f32 },
+    MoveTable { position: usize, target: usize },
+    ResizeTableColumn { position: usize, column: usize, width_pt: f32 },
+    ResizeTableRow { position: usize, row: usize, height_pt: f32 },
+    AddTableRowForTab(usize),
+    InsertTableRow { position: usize, row: usize },
+    SelectTableCell { position: usize, row: usize, column: usize, extend: bool },
+    FormatTableCell { position: usize, row: usize, column: usize, format: crate::document::TableCellFormat },
+    IgnoreMisspelling { start: usize, end: usize },
 }
 
 #[derive(Clone, Copy)]
@@ -289,12 +302,18 @@ fn inline_element_size(element: &InlineElement, galley: &Galley, zoom: f32) -> (
             height_pt,
             ..
         } => (width_pt.max(24.0) * scale, height_pt.max(20.0) * scale),
-        InlineElement::Table { cells, .. } => {
+        InlineElement::Table { cells, cell_width_pt, row_height_pt, column_widths_pt, row_heights_pt, .. } => {
             let rows = cells.len().max(1) as f32;
-            let columns = cells.iter().map(Vec::len).max().unwrap_or(1).max(1) as f32;
+            let columns = cells.iter().map(Vec::len).max().unwrap_or(1).max(1);
+            let width = (0..columns).map(|column| {
+                column_widths_pt.get(column).copied().unwrap_or(*cell_width_pt).clamp(30.0, 600.0)
+            }).sum::<f32>();
+            let height = (0..rows as usize).map(|row| {
+                row_heights_pt.get(row).copied().unwrap_or(*row_height_pt).clamp(16.0, 180.0)
+            }).sum::<f32>();
             (
-                (columns * 90.0).max(180.0).min(420.0) * scale,
-                (rows * 26.0 + 2.0) * scale,
+                width.max(120.0) * scale,
+                height * scale,
             )
         }
         InlineElement::Chart { .. } => (250.0 * scale, 150.0 * scale),
@@ -425,41 +444,73 @@ fn paint_inline_element(
                 }
             }
         }
-        InlineElement::Table { cells, style } => {
+        InlineElement::Table {
+            cells, style, header_row, total_row, first_column, last_column,
+            banded_rows, banded_columns, border_width_pt, border_color,
+            cell_width_pt, row_height_pt, column_widths_pt, row_heights_pt, merged_cells, cell_formats, ..
+        } => {
             let rows = cells.len().max(1);
             let cols = cells.iter().map(Vec::len).max().unwrap_or(1).max(1);
-            let cell_width = rect.width() / cols as f32;
-            let cell_height = rect.height() / rows as f32;
+            let scale = 96.0 / 72.0 * zoom;
+            let mut widths: Vec<f32> = (0..cols).map(|col| column_widths_pt.get(col).copied().unwrap_or(*cell_width_pt).clamp(30.0, 600.0) * scale).collect();
+            let mut heights: Vec<f32> = (0..rows).map(|row| row_heights_pt.get(row).copied().unwrap_or(*row_height_pt).clamp(16.0, 180.0) * scale).collect();
+            let responsive_x = (rect.width() / widths.iter().sum::<f32>().max(1.0)).min(1.0);
+            let responsive_y = (rect.height() / heights.iter().sum::<f32>().max(1.0)).min(1.0);
+            for width in &mut widths { *width *= responsive_x; }
+            for height in &mut heights { *height *= responsive_y; }
             painter.rect_filled(rect, 0.0, Color32::WHITE);
             for row in 0..rows {
                 for col in 0..cols {
+                    let merged = merged_cells.iter().find(|merged| {
+                        row >= merged.row && row < merged.row + merged.row_span
+                            && col >= merged.column && col < merged.column + merged.column_span
+                    });
+                    if merged.is_some_and(|merged| merged.row != row || merged.column != col) { continue; }
+                    let row_span = merged.map_or(1, |merged| merged.row_span);
+                    let column_span = merged.map_or(1, |merged| merged.column_span);
+                    let left = rect.left() + widths.iter().take(col).sum::<f32>();
+                    let top = rect.top() + heights.iter().take(row).sum::<f32>();
                     let cell = Rect::from_min_size(
-                        Pos2::new(
-                            rect.left() + col as f32 * cell_width,
-                            rect.top() + row as f32 * cell_height,
-                        ),
-                        Vec2::new(cell_width, cell_height),
+                        Pos2::new(left, top),
+                        Vec2::new(widths.iter().skip(col).take(column_span).sum(), heights.iter().skip(row).take(row_span).sum()),
                     );
-                    let fill = match style {
-                        TableStyle::Grid if row == 0 => Some(Color32::from_rgb(226, 236, 249)),
-                        TableStyle::Banded if row % 2 == 0 => Some(Color32::from_rgb(239, 244, 251)),
-                        TableStyle::Accent if row == 0 => Some(ink),
-                        _ => None,
+                    let is_header = *header_row && row == 0;
+                    let is_total = *total_row && row + 1 == rows;
+                    let is_first = *first_column && col == 0;
+                    let is_last = *last_column && col + 1 == cols;
+                    let fill = if *style == TableStyle::Plain {
+                        None
+                    } else if (is_header || is_first) && *style == TableStyle::Accent {
+                        Some(ink)
+                    } else if is_total {
+                        Some(Color32::from_rgb(226, 236, 249))
+                    } else if is_header || is_first || is_last {
+                        Some(Color32::from_rgb(226, 236, 249))
+                    } else if *banded_rows && row % 2 == 1 {
+                        Some(Color32::from_rgb(239, 244, 251))
+                    } else if *banded_columns && col % 2 == 1 {
+                        Some(Color32::from_rgb(239, 244, 251))
+                    } else {
+                        None
                     };
+                    let fill = cell_formats.get(row).and_then(|row| row.get(col))
+                        .and_then(|format| format.background)
+                        .map(|rgb| Color32::from_rgb(rgb[0], rgb[1], rgb[2]))
+                        .or(fill);
                     if let Some(fill) = fill {
                         painter.rect_filled(cell, 0.0, fill);
                     }
-                    if *style != TableStyle::Plain {
-                        painter.rect_stroke(cell, 0.0, Stroke::new(1.0_f32, Color32::from_gray(150)), egui::StrokeKind::Inside);
-                    }
-                    if let Some(text) = cells.get(row).and_then(|cells| cells.get(col)) {
-                        painter.with_clip_rect(cell.shrink(1.0)).text(
-                            cell.center(),
-                            egui::Align2::CENTER_CENTER,
-                            text,
-                            FontId::proportional(10.0 * zoom),
-                            if *style == TableStyle::Accent && row == 0 { Color32::WHITE } else { Color32::from_gray(35) },
+                    if *border_width_pt > 0.0 {
+                        let sides = cell_formats.get(row).and_then(|row| row.get(col))
+                            .and_then(|format| format.borders).unwrap_or([true; 4]);
+                        let stroke = Stroke::new(
+                            border_width_pt.clamp(0.0, 6.0) * 96.0 / 72.0 * zoom,
+                            Color32::from_rgb(border_color[0], border_color[1], border_color[2]),
                         );
+                        if sides[0] { painter.line_segment([cell.left_top(), cell.right_top()], stroke); }
+                        if sides[1] { painter.line_segment([cell.left_bottom(), cell.right_bottom()], stroke); }
+                        if sides[2] { painter.line_segment([cell.left_top(), cell.left_bottom()], stroke); }
+                        if sides[3] { painter.line_segment([cell.right_top(), cell.right_bottom()], stroke); }
                     }
                 }
             }
@@ -874,6 +925,7 @@ fn build_layout(ui: &mut egui::Ui, document: &Document, zoom: f32) -> Layout {
                     height,
                     hyperlink: styled.hyperlink.clone(),
                     element,
+                    change: styled.change,
                 });
             }
 
@@ -1002,6 +1054,7 @@ fn build_layout(ui: &mut egui::Ui, document: &Document, zoom: f32) -> Layout {
                         line: line_index,
                         hyperlink: None,
                         element: None,
+                        commented: false,
                     });
                 }
                 let mut x = left;
@@ -1021,17 +1074,22 @@ fn build_layout(ui: &mut egui::Ui, document: &Document, zoom: f32) -> Layout {
                         rect,
                         color: if item.hyperlink.is_some() {
                             Color32::from_rgb(35, 93, 171)
+                        } else if item.change == Some(ChangeMark::Inserted) {
+                            Color32::from_rgb(20, 130, 75)
+                        } else if item.change == Some(ChangeMark::Deleted) {
+                            Color32::from_rgb(190, 45, 45)
                         } else {
                             color32(item.style.color)
                         },
                         highlight: item.style.highlight.map(color32),
                         galley: item.galley,
-                        underline: item.style.underline || item.hyperlink.is_some(),
-                        strikethrough: item.style.strikethrough,
+                        underline: item.style.underline || item.hyperlink.is_some() || item.change == Some(ChangeMark::Inserted),
+                        strikethrough: item.style.strikethrough || item.change == Some(ChangeMark::Deleted),
                         page,
                         line: line_index,
                         hyperlink: item.hyperlink,
                         element: item.element,
+                        commented: document.comments.iter().any(|comment| !comment.resolved && item.position >= comment.start && item.position < comment.end),
                     });
                     x += item.width;
                 }
@@ -1081,6 +1139,12 @@ pub fn show(
     cursor_move: Option<CursorMove>,
     texture_cache: &mut HashMap<u64, (egui::TextureHandle, Arc<Vec<u8>>)>,
     request_focus: bool,
+    scroll_to_caret: bool,
+    misspellings: &[(usize, usize)],
+    proofing_language: crate::proofing::Language,
+    selected_block: Option<usize>,
+    selected_table_cell: Option<(usize, usize)>,
+    table_cell_anchor: Option<(usize, usize)>,
 ) -> EditorResult {
     let layout = build_layout(ui, document, zoom);
     let mut actions = Vec::new();
@@ -1120,10 +1184,20 @@ pub fn show(
                             Vec2::new(layout.width, layout.height),
                             Sense::click_and_drag(),
                         );
+                        let table_cell_focused = layout.glyphs.iter().filter(|glyph| glyph.page == page).any(|glyph| {
+                            let Some(InlineElement::Table { cells, .. }) = &glyph.element else { return false };
+                            let columns = cells.iter().map(Vec::len).max().unwrap_or(1).max(1);
+                            (0..cells.len().max(1)).any(|row| {
+                                (0..columns).any(|column| {
+                                    ui.memory(|memory| memory.has_focus(egui::Id::new(("document-table-cell", glyph.position, row, column))))
+                                })
+                            })
+                        });
                         let moved_here = move_target
                             .is_some_and(|position| layout.page_for_position(position) == page);
                         let should_focus = moved_here
                             || (request_focus
+                                && !table_cell_focused
                                 && layout.page_for_position(move_target.unwrap_or(caret)) == page);
                         if should_focus {
                             response.request_focus();
@@ -1277,11 +1351,327 @@ pub fn show(
                                     texture_cache,
                                     ui.ctx(),
                                 );
+                                if let InlineElement::Table {
+                                    cells,
+                                    style,
+                                    header_row,
+                                    first_column,
+                                    cell_width_pt,
+                                    row_height_pt,
+                                    column_widths_pt,
+                                    row_heights_pt,
+                                    merged_cells,
+                                    cell_formats,
+                                    ..
+                                } = element
+                                {
+                                    let row_count = cells.len().max(1);
+                                    let column_count = cells.iter().map(Vec::len).max().unwrap_or(1).max(1);
+                                    let table_scale = 96.0 / 72.0 * zoom;
+                                    let mut col_widths: Vec<f32> = (0..column_count).map(|column| {
+                                        column_widths_pt.get(column).copied().unwrap_or(*cell_width_pt).clamp(30.0, 600.0) * table_scale
+                                    }).collect();
+                                    let mut row_heights: Vec<f32> = (0..row_count).map(|row| {
+                                        row_heights_pt.get(row).copied().unwrap_or(*row_height_pt).clamp(16.0, 180.0) * table_scale
+                                    }).collect();
+                                    let responsive_x = (screen_rect.width() / col_widths.iter().sum::<f32>().max(1.0)).min(1.0);
+                                    let responsive_y = (screen_rect.height() / row_heights.iter().sum::<f32>().max(1.0)).min(1.0);
+                                    for width in &mut col_widths { *width *= responsive_x; }
+                                    for height in &mut row_heights { *height *= responsive_y; }
+                                    for row in 0..row_count {
+                                        let row_top = screen_rect.top() + row_heights.iter().take(row).sum::<f32>();
+                                        for column in 0..column_count {
+                                            let merged = merged_cells.iter().find(|merged| {
+                                                row >= merged.row && row < merged.row + merged.row_span
+                                                    && column >= merged.column && column < merged.column + merged.column_span
+                                            });
+                                            if merged.is_some_and(|merged| merged.row != row || merged.column != column) { continue; }
+                                            let row_span = merged.map_or(1, |merged| merged.row_span);
+                                            let column_span = merged.map_or(1, |merged| merged.column_span);
+                                            let column_left = screen_rect.left() + col_widths.iter().take(column).sum::<f32>();
+                                            let cell = Rect::from_min_size(
+                                                Pos2::new(column_left, row_top),
+                                                Vec2::new(col_widths.iter().skip(column).take(column_span).sum(), row_heights.iter().skip(row).take(row_span).sum()),
+                                            );
+                                            if selected_block == Some(glyph.position) {
+                                                if let Some((anchor_row, anchor_column)) = table_cell_anchor {
+                                                    if row >= anchor_row.min(selected_table_cell.map_or(anchor_row, |cell| cell.0))
+                                                        && row <= anchor_row.max(selected_table_cell.map_or(anchor_row, |cell| cell.0))
+                                                        && column >= anchor_column.min(selected_table_cell.map_or(anchor_column, |cell| cell.1))
+                                                        && column <= anchor_column.max(selected_table_cell.map_or(anchor_column, |cell| cell.1))
+                                                    {
+                                                        painter.rect_filled(cell.shrink(1.0 * zoom), 0.0, Color32::from_rgba_unmultiplied(35, 93, 171, 34));
+                                                        painter.rect_stroke(cell, 0.0, Stroke::new(1.2 * zoom, Color32::from_rgb(35, 93, 171)), egui::StrokeKind::Inside);
+                                                    }
+                                                }
+                                            }
+                                            let mut value = cells
+                                                .get(row)
+                                                .and_then(|row| row.get(column))
+                                                .cloned()
+                                                .unwrap_or_default();
+                                            let cell_format = cell_formats.get(row).and_then(|row| row.get(column)).cloned().unwrap_or_default();
+                                            if let Some(highlight) = cell_format.highlight {
+                                                painter.rect_filled(
+                                                    cell.shrink(3.0 * zoom),
+                                                    0.0,
+                                                    Color32::from_rgb(highlight[0], highlight[1], highlight[2]),
+                                                );
+                                            }
+                                            let text_color = cell_format.text_color
+                                                .map(|rgb| Color32::from_rgb(rgb[0], rgb[1], rgb[2]))
+                                                .unwrap_or_else(|| if *style == TableStyle::Accent
+                                                && ((*header_row && row == 0) || (*first_column && column == 0))
+                                            {
+                                                Color32::WHITE
+                                            } else {
+                                                ui.visuals().text_color()
+                                            });
+                                            let font_style = TextStyle {
+                                                font: cell_format.font,
+                                                size: cell_format.font_size,
+                                                bold: cell_format.bold,
+                                                italic: cell_format.italic,
+                                                underline: cell_format.underline,
+                                                strikethrough: cell_format.strikethrough,
+                                                color: cell_format.text_color.unwrap_or([34, 40, 49]),
+                                                highlight: cell_format.highlight,
+                                            };
+                                            let horizontal_align = match cell_format.alignment {
+                                                crate::document::TableCellAlignment::Left => egui::Align::LEFT,
+                                                crate::document::TableCellAlignment::Center => egui::Align::Center,
+                                                crate::document::TableCellAlignment::Right => egui::Align::RIGHT,
+                                            };
+                                            let line_count = value.lines().count().max(1);
+                                            let text_height = (cell_format.font_size.clamp(7.0, 40.0) * 1.45 * zoom
+                                                * cell_format.line_spacing.clamp(1.0, 2.0) * line_count as f32)
+                                                .min((cell.height() - 6.0 * zoom).max(12.0));
+                                            let indent = cell_format.indent.min(8) as f32 * 14.0 * zoom;
+                                            let before = cell_format.space_before.clamp(0.0, 24.0) * zoom;
+                                            let after = cell_format.space_after.clamp(0.0, 24.0) * zoom;
+                                            let text_top = match cell_format.vertical_alignment {
+                                                crate::document::TableCellVerticalAlignment::Top => cell.top() + 3.0 * zoom + before,
+                                                crate::document::TableCellVerticalAlignment::Center => cell.center().y - (text_height + before + after) * 0.5 + before,
+                                                crate::document::TableCellVerticalAlignment::Bottom => cell.bottom() - text_height - 3.0 * zoom - after,
+                                            };
+                                            let text_rect = Rect::from_min_size(
+                                                Pos2::new(cell.left() + 3.0 * zoom + indent, text_top),
+                                                Vec2::new((cell.width() - 6.0 * zoom - indent).max(12.0), text_height.max(12.0)),
+                                            );
+                                            let cell_id = egui::Id::new(("document-table-cell", glyph.position, row, column));
+                                            let tab_pressed = ui.memory(|memory| memory.has_focus(cell_id))
+                                                && !ui.memory(|memory| memory.any_popup_open())
+                                                && ui.input(|input| input.key_pressed(egui::Key::Tab));
+                                            if tab_pressed {
+                                                let reverse = ui.input(|input| input.modifiers.shift);
+                                                ui.ctx().input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Tab));
+                                                let (next_row, next_column) = if reverse {
+                                                    if column > 0 { (row, column - 1) }
+                                                    else if row > 0 { (row - 1, column_count - 1) }
+                                                    else { (0, 0) }
+                                                } else if column + 1 < column_count {
+                                                    (row, column + 1)
+                                                } else {
+                                                    (row + 1, 0)
+                                                };
+                                                if !reverse && next_row >= row_count {
+                                                    actions.push(EditorAction::AddTableRowForTab(glyph.position));
+                                                }
+                                                ui.ctx().data_mut(|data| data.insert_temp(
+                                                    egui::Id::new("table-tab-focus"),
+                                                    (glyph.position, next_row, next_column),
+                                                ));
+                                            }
+                                            let pending_focus = ui.ctx().data(|data| {
+                                                data.get_temp::<(usize, usize, usize)>(egui::Id::new("table-tab-focus"))
+                                                    == Some((glyph.position, row, column))
+                                            });
+                                            let response = ui.put(
+                                                text_rect,
+                                                egui::TextEdit::multiline(&mut value)
+                                                    .desired_rows(line_count)
+                                                    .id(cell_id)
+                                                    .frame(false)
+                                                    .desired_width((cell.width() - 6.0 * zoom).max(12.0))
+                                                    .font(font_id(font_style, zoom))
+                                                    .horizontal_align(horizontal_align)
+                                                    .text_color(text_color),
+                                            );
+                                            if cell_format.underline || cell_format.strikethrough {
+                                                let paint = ui.painter();
+                                                let line_height = cell_format.font_size.clamp(7.0, 40.0) * zoom
+                                                    * cell_format.line_spacing.clamp(1.0, 2.0) * 1.2;
+                                                for (line_index, line) in value.lines().enumerate() {
+                                                    if line.is_empty() { continue; }
+                                                    let galley = paint.layout_no_wrap(line.to_owned(), font_id(font_style, zoom), text_color);
+                                                    let width = galley.size().x.min(text_rect.width());
+                                                    let left = match horizontal_align {
+                                                        egui::Align::Center => text_rect.center().x - width * 0.5,
+                                                        egui::Align::RIGHT => text_rect.right() - width,
+                                                        _ => text_rect.left(),
+                                                    };
+                                                    let top = text_rect.top() + line_index as f32 * line_height;
+                                                    if cell_format.strikethrough {
+                                                        let y = top + line_height * 0.52;
+                                                        paint.line_segment([Pos2::new(left, y), Pos2::new(left + width, y)], Stroke::new(1.0 * zoom, text_color));
+                                                    }
+                                                    if cell_format.underline {
+                                                        let y = top + line_height * 0.9;
+                                                        paint.line_segment([Pos2::new(left, y), Pos2::new(left + width, y)], Stroke::new(1.0 * zoom, text_color));
+                                                    }
+                                                }
+                                            }
+                                            if pending_focus {
+                                                response.request_focus();
+                                                ui.ctx().data_mut(|data| data.remove::<(usize, usize, usize)>(egui::Id::new("table-tab-focus")));
+                                            }
+                                            if response.gained_focus() || response.clicked() {
+                                                actions.push(EditorAction::SelectTableCell {
+                                                    position: glyph.position,
+                                                    row,
+                                                    column,
+                                                    extend: ui.input(|input| input.modifiers.shift),
+                                                });
+                                            }
+                                            if response.changed() {
+                                                actions.push(EditorAction::EditTableCell {
+                                                    position: glyph.position,
+                                                    row,
+                                                    column,
+                                                    value,
+                                                });
+                                            }
+                                        }
+                                    }
+                                    for column in 0..column_count.saturating_sub(1) {
+                                        let edge_x = screen_rect.left() + col_widths.iter().take(column + 1).sum::<f32>();
+                                        let edge = Rect::from_min_max(
+                                            Pos2::new(edge_x - 4.0 * zoom, screen_rect.top()),
+                                            Pos2::new(edge_x + 4.0 * zoom, screen_rect.bottom()),
+                                        );
+                                        let resize = ui.interact(edge, egui::Id::new(("table-column-edge", glyph.position, column)), egui::Sense::drag())
+                                            .on_hover_cursor(egui::CursorIcon::ResizeColumn)
+                                            .on_hover_text("Drag to resize this column");
+                                        if resize.hovered() || resize.dragged() {
+                                            painter.line_segment([Pos2::new(edge_x, screen_rect.top()), Pos2::new(edge_x, screen_rect.bottom())], Stroke::new(2.0 * zoom, Color32::from_rgb(35, 93, 171)));
+                                        }
+                                        let base_id = egui::Id::new(("table-column-base", glyph.position, column));
+                                        let base_width = column_widths_pt.get(column).copied().unwrap_or(*cell_width_pt);
+                                        if resize.drag_started() {
+                                            if let Some(pointer) = resize.interact_pointer_pos() {
+                                                ui.ctx().data_mut(|data| data.insert_temp(base_id, (base_width, pointer.x)));
+                                            }
+                                            actions.push(EditorAction::StartTableResize(glyph.position));
+                                        }
+                                        if resize.dragged() {
+                                            let (base, start_x) = ui.ctx().data(|data| data.get_temp::<(f32, f32)>(base_id)).unwrap_or((base_width, 0.0));
+                                            let pointer_x = resize.interact_pointer_pos().map_or(start_x, |pointer| pointer.x);
+                                            actions.push(EditorAction::ResizeTableColumn {
+                                                position: glyph.position,
+                                                column,
+                                                width_pt: (base + (pointer_x - start_x) / (table_scale * responsive_x)).clamp(30.0, 600.0),
+                                            });
+                                        }
+                                    }
+                                    for row in 0..row_count.saturating_sub(1) {
+                                        let edge_y = screen_rect.top() + row_heights.iter().take(row + 1).sum::<f32>();
+                                        let edge = Rect::from_min_max(
+                                            Pos2::new(screen_rect.left(), edge_y - 4.0 * zoom),
+                                            Pos2::new(screen_rect.right(), edge_y + 4.0 * zoom),
+                                        );
+                                        let resize = ui.interact(edge, egui::Id::new(("table-row-edge", glyph.position, row)), egui::Sense::drag())
+                                            .on_hover_cursor(egui::CursorIcon::ResizeRow)
+                                            .on_hover_text("Drag to resize this row");
+                                        if resize.hovered() || resize.dragged() {
+                                            painter.line_segment([Pos2::new(screen_rect.left(), edge_y), Pos2::new(screen_rect.right(), edge_y)], Stroke::new(2.0 * zoom, Color32::from_rgb(35, 93, 171)));
+                                        }
+                                        let base_id = egui::Id::new(("table-row-base", glyph.position, row));
+                                        let base_height = row_heights_pt.get(row).copied().unwrap_or(*row_height_pt);
+                                        if resize.drag_started() {
+                                            if let Some(pointer) = resize.interact_pointer_pos() {
+                                                ui.ctx().data_mut(|data| data.insert_temp(base_id, (base_height, pointer.y)));
+                                            }
+                                            actions.push(EditorAction::StartTableResize(glyph.position));
+                                        }
+                                        if resize.dragged() {
+                                            let (base, start_y) = ui.ctx().data(|data| data.get_temp::<(f32, f32)>(base_id)).unwrap_or((base_height, 0.0));
+                                            let pointer_y = resize.interact_pointer_pos().map_or(start_y, |pointer| pointer.y);
+                                            actions.push(EditorAction::ResizeTableRow {
+                                                position: glyph.position,
+                                                row,
+                                                height_pt: (base + (pointer_y - start_y) / (table_scale * responsive_y)).clamp(16.0, 180.0),
+                                            });
+                                        }
+                                    }
+                                    let handle_rect = Rect::from_min_size(
+                                        Pos2::new(screen_rect.right() - 4.0 * zoom, screen_rect.bottom() - 4.0 * zoom),
+                                        Vec2::splat(12.0 * zoom),
+                                    );
+                                    let handle = ui.interact(
+                                        handle_rect,
+                                        egui::Id::new(("table-resize-handle", glyph.position)),
+                                        egui::Sense::drag(),
+                                    ).on_hover_text("Drag to resize table");
+                                    if selected_block == Some(glyph.position) || handle.hovered() || handle.dragged() {
+                                        painter.rect_filled(handle_rect, 2.0 * zoom, Color32::from_rgb(35, 93, 171));
+                                        painter.rect_stroke(handle_rect, 2.0 * zoom, Stroke::new(1.0_f32, Color32::WHITE), egui::StrokeKind::Inside);
+                                    }
+                                    let scale = 96.0 / 72.0 * zoom;
+                                    let base_id = egui::Id::new(("table-resize-base", glyph.position));
+                                    if handle.drag_started() {
+                                        if let Some(pointer) = handle.interact_pointer_pos() {
+                                            ui.ctx().data_mut(|data| data.insert_temp(base_id, (*cell_width_pt, *row_height_pt, pointer)));
+                                        }
+                                        actions.push(EditorAction::StartTableResize(glyph.position));
+                                    }
+                                    if handle.dragged() {
+                                        let (base_width, base_height, start) = ui.ctx().data(|data| data.get_temp::<(f32, f32, Pos2)>(base_id))
+                                            .unwrap_or((*cell_width_pt, *row_height_pt, Pos2::ZERO));
+                                        let pointer = handle.interact_pointer_pos().unwrap_or(start);
+                                        actions.push(EditorAction::ResizeTable {
+                                            position: glyph.position,
+                                            cell_width_pt: (base_width + (pointer.x - start.x) / (scale * column_count as f32)).clamp(30.0, 600.0),
+                                            row_height_pt: (base_height + (pointer.y - start.y) / (scale * row_count as f32)).clamp(16.0, 180.0),
+                                        });
+                                    }
+                                    if selected_block == Some(glyph.position) {
+                                        let move_rect = Rect::from_min_size(
+                                            Pos2::new(screen_rect.left() - 13.0 * zoom, screen_rect.top() - 13.0 * zoom),
+                                            Vec2::splat(16.0 * zoom),
+                                        );
+                                        let mover = ui.interact(
+                                            move_rect,
+                                            egui::Id::new(("table-move-handle", glyph.position)),
+                                            egui::Sense::click_and_drag(),
+                                        ).on_hover_text("Click to insert a row above; drag to move the table");
+                                        painter.rect_filled(move_rect, 3.0 * zoom, Color32::from_rgb(35, 93, 171));
+                                        let center = move_rect.center();
+                                        let ink = Stroke::new(1.2 * zoom, Color32::WHITE);
+                                        painter.line_segment([Pos2::new(center.x, move_rect.top() + 3.0 * zoom), Pos2::new(center.x, move_rect.bottom() - 3.0 * zoom)], ink);
+                                        painter.line_segment([Pos2::new(move_rect.left() + 3.0 * zoom, center.y), Pos2::new(move_rect.right() - 3.0 * zoom, center.y)], ink);
+                                        if mover.clicked() {
+                                            actions.push(EditorAction::InsertTableRow { position: glyph.position, row: 0 });
+                                        }
+                                        if mover.drag_stopped() {
+                                            if let Some(pointer) = mover.interact_pointer_pos() {
+                                                let target = layout.position_at(page, pointer - origin).min(document.len());
+                                                actions.push(EditorAction::MoveTable { position: glyph.position, target });
+                                            }
+                                        }
+                                    }
+                                }
                             } else {
                                 painter.galley(
                                     origin + glyph.rect.min.to_vec2(),
                                     glyph.galley.clone(),
                                     glyph.color,
+                                );
+                            }
+                            if glyph.commented {
+                                let y = origin.y + glyph.rect.bottom() - 2.5 * zoom;
+                                painter.line_segment(
+                                    [Pos2::new(origin.x + glyph.rect.left(), y), Pos2::new(origin.x + glyph.rect.right(), y)],
+                                    Stroke::new(2.0 * zoom, Color32::from_rgb(224, 145, 35)),
                                 );
                             }
                             if glyph.element.is_none() && (glyph.underline || glyph.strikethrough)
@@ -1307,8 +1697,38 @@ pub fn show(
                                     );
                                 }
                             }
+                            if glyph.element.is_none() && misspellings.iter().any(|(start, end)| {
+                                glyph.position >= *start && glyph.position < *end
+                            }) {
+                                let y = origin.y + glyph.rect.bottom() - 1.0 * zoom;
+                                let x1 = origin.x + glyph.rect.left();
+                                let x2 = origin.x + glyph.rect.right();
+                                painter.line_segment(
+                                    [Pos2::new(x1, y), Pos2::new(x2, y)],
+                                    Stroke::new(1.5 * zoom, Color32::from_rgb(220, 35, 45)),
+                                );
+                            }
                         }
 
+                        let mut paragraph_start: usize = 0;
+                        for paragraph in &document.paragraphs {
+                            if let Some(change) = paragraph.break_change {
+                                let position = paragraph_start.saturating_sub(1);
+                                if paragraph_start > 0 && layout.page_for_position(position) == page {
+                                    let marker = layout.caret_rect(position).translate(origin.to_vec2());
+                                    let color = if change == ChangeMark::Inserted {
+                                        Color32::from_rgb(20, 130, 75)
+                                    } else {
+                                        Color32::from_rgb(190, 45, 45)
+                                    };
+                                    painter.text(marker.min, egui::Align2::LEFT_TOP, "¶", FontId::proportional(10.0 * zoom), color);
+                                    if change == ChangeMark::Deleted {
+                                        painter.line_segment([marker.min, Pos2::new(marker.min.x + 8.0 * zoom, marker.min.y + 5.0 * zoom)], Stroke::new(1.0 * zoom, color));
+                                    }
+                                }
+                            }
+                            paragraph_start += paragraph.chars.len() + 1;
+                        }
                         let display_caret = move_target.unwrap_or(caret);
                         let local_caret = layout.caret_rect(display_caret);
                         if local_caret.center().x.is_finite()
@@ -1328,23 +1748,25 @@ pub fn show(
                         if response.double_clicked() {
                             if let Some(pointer) = response.interact_pointer_pos() {
                                 let local = pointer - origin;
-                                let (start, end, element_position) = if let Some(position) =
-                                    layout.element_at(page, Pos2::new(local.x, local.y))
-                                {
-                                    (position, position + 1, Some(position))
-                                } else {
-                                    let position = layout.position_at(page, local);
-                                    let (start, end) = document.word_bounds(position);
-                                    (start, end, None)
-                                };
-                                actions.push(EditorAction::Selection {
-                                    caret: end,
-                                    anchor: Some(start),
-                                });
-                                if let Some(position) = element_position {
-                                    actions.push(EditorAction::EditInlineElement(position));
+                                let hit_element = layout.element_at(page, Pos2::new(local.x, local.y));
+                                let is_table = hit_element.is_some_and(|position| matches!(document.inline_element_at(position), Some(InlineElement::Table { .. })));
+                                if !is_table {
+                                    let (start, end, element_position) = if let Some(position) = hit_element {
+                                        (position, position + 1, Some(position))
+                                    } else {
+                                        let position = layout.position_at(page, local);
+                                        let (start, end) = document.word_bounds(position);
+                                        (start, end, None)
+                                    };
+                                    actions.push(EditorAction::Selection {
+                                        caret: end,
+                                        anchor: Some(start),
+                                    });
+                                    if let Some(position) = element_position {
+                                        actions.push(EditorAction::EditInlineElement(position));
+                                    }
+                                    response.request_focus();
                                 }
-                                response.request_focus();
                             }
                         } else if response.drag_started() {
                             if let Some(pointer) = response.interact_pointer_pos() {
@@ -1381,13 +1803,15 @@ pub fn show(
                                     page,
                                     Pos2::new(pointer.x - origin.x, pointer.y - origin.y),
                                 ) {
-                                    // Select inline objects as a single document unit so the
-                                    // Insert ribbon can edit or delete them after one click.
-                                    actions.push(EditorAction::Selection {
-                                        caret: position + 1,
-                                        anchor: Some(position),
-                                    });
-                                    response.request_focus();
+                                    if !matches!(document.inline_element_at(position), Some(InlineElement::Table { .. })) {
+                                        // Select inline objects as a single document unit so the
+                                        // Insert ribbon can edit or delete them after one click.
+                                        actions.push(EditorAction::Selection {
+                                            caret: position + 1,
+                                            anchor: Some(position),
+                                        });
+                                        response.request_focus();
+                                    }
                                 } else {
                                     let position = layout.position_at(page, pointer - origin);
                                     let new_anchor = if ui.input(|input| input.modifiers.shift) {
@@ -1403,6 +1827,34 @@ pub fn show(
                                 }
                             }
                         }
+                        if response.secondary_clicked() {
+                            if let Some(pointer) = response.interact_pointer_pos() {
+                                let position = layout.position_at(page, pointer - origin);
+                                let bounds = crate::proofing::word_bounds(
+                                    &document.plain_text(), position, proofing_language,
+                                );
+                                ui.ctx().data_mut(|data| {
+                                    data.insert_temp(egui::Id::new("spellcheck-context-range"), bounds);
+                                });
+                            }
+                        }
+                        response.context_menu(|ui| {
+                            ui.set_min_width(180.0);
+                            let Some((start, end)) = ui.ctx().data(|data| {
+                                data.get_temp::<(usize, usize)>(egui::Id::new("spellcheck-context-range"))
+                            }) else { return; };
+                            let plain_text = document.plain_text();
+                            if start == end || !misspellings.iter().any(|range| *range == (start, end)) {
+                                ui.label("No spelling issue here");
+                                return;
+                            }
+                            let word: String = plain_text.chars().skip(start).take(end - start).collect();
+                            ui.add(egui::Label::new(format!("Spelling: {word}")).wrap_mode(egui::TextWrapMode::Extend));
+                            if ui.button("Ignore").clicked() {
+                                actions.push(EditorAction::IgnoreMisspelling { start, end });
+                                ui.close_menu();
+                            }
+                        });
                     },
                 );
                 ui.add_space(22.0);
@@ -1455,7 +1907,7 @@ pub fn show(
         }
     }
 
-    if !actions.is_empty() {
+    if !actions.is_empty() || scroll_to_caret {
         if let Some(rect) = caret_screen_rect {
             ui.scroll_to_rect(rect.expand(30.0), Some(UiAlign::Center));
         }
@@ -1605,7 +2057,7 @@ mod tests {
         raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 800.0)));
         let full = context.run(raw, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                show(ui, &document, 0, None, 1.0, None, &mut cache, false);
+                show(ui, &document, 0, None, 1.0, None, &mut cache, false, false, &[], crate::proofing::Language::EnglishUs, None, None, None);
             });
         });
         let mut image_meshes = 0;

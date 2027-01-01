@@ -89,8 +89,9 @@ pub enum BreakBefore {
     Section,
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub enum FontFamily {
+    #[default]
     SegoeUI,
     Arial,
     TimesNewRoman,
@@ -183,6 +184,23 @@ pub struct StyledChar {
     pub hyperlink: Option<String>,
     #[serde(default)]
     pub element: Option<InlineElement>,
+    #[serde(default)]
+    pub change: Option<ChangeMark>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum ChangeMark {
+    Inserted,
+    Deleted,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReviewComment {
+    pub start: usize,
+    pub end: usize,
+    pub text: String,
+    #[serde(default)]
+    pub resolved: bool,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -225,6 +243,91 @@ pub enum DiagramLayout {
     Cycle,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MergedCell {
+    pub row: usize,
+    pub column: usize,
+    pub row_span: usize,
+    pub column_span: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum TableCellAlignment {
+    Left,
+    #[default]
+    Center,
+    Right,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum TableCellVerticalAlignment {
+    Top,
+    #[default]
+    Center,
+    Bottom,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct TableCellFormat {
+    #[serde(default)]
+    pub background: Option<[u8; 3]>,
+    #[serde(default)]
+    pub text_color: Option<[u8; 3]>,
+    #[serde(default)]
+    pub alignment: TableCellAlignment,
+    #[serde(default)]
+    pub vertical_alignment: TableCellVerticalAlignment,
+    #[serde(default)]
+    pub bold: bool,
+    #[serde(default)]
+    pub italic: bool,
+    #[serde(default)]
+    pub underline: bool,
+    #[serde(default)]
+    pub strikethrough: bool,
+    #[serde(default)]
+    pub highlight: Option<[u8; 3]>,
+    #[serde(default)]
+    pub font: FontFamily,
+    #[serde(default)]
+    pub indent: u8,
+    #[serde(default = "default_cell_line_spacing")]
+    pub line_spacing: f32,
+    #[serde(default)]
+    pub space_before: f32,
+    #[serde(default)]
+    pub space_after: f32,
+    #[serde(default = "default_table_cell_font_size")]
+    pub font_size: f32,
+    #[serde(default)]
+    pub borders: Option<[bool; 4]>,
+}
+
+impl Default for TableCellFormat {
+    fn default() -> Self {
+        Self {
+            background: None,
+            text_color: None,
+            alignment: TableCellAlignment::Center,
+            vertical_alignment: TableCellVerticalAlignment::Center,
+            bold: false,
+            italic: false,
+            underline: false,
+            strikethrough: false,
+            highlight: None,
+            font: FontFamily::SegoeUI,
+            indent: 0,
+            line_spacing: 1.25,
+            space_before: 0.0,
+            space_after: 0.0,
+            font_size: 10.0,
+            borders: None,
+        }
+    }
+}
+
+fn default_cell_line_spacing() -> f32 { 1.25 }
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub enum InlineElement {
     Image {
@@ -244,6 +347,34 @@ pub enum InlineElement {
         cells: Vec<Vec<String>>,
         #[serde(default)]
         style: TableStyle,
+        #[serde(default = "default_true")]
+        header_row: bool,
+        #[serde(default)]
+        total_row: bool,
+        #[serde(default)]
+        first_column: bool,
+        #[serde(default)]
+        last_column: bool,
+        #[serde(default = "default_true")]
+        banded_rows: bool,
+        #[serde(default)]
+        banded_columns: bool,
+        #[serde(default = "default_table_cell_width")]
+        cell_width_pt: f32,
+        #[serde(default = "default_table_row_height")]
+        row_height_pt: f32,
+        #[serde(default = "default_table_border_width")]
+        border_width_pt: f32,
+        #[serde(default = "default_table_border_color")]
+        border_color: [u8; 3],
+        #[serde(default)]
+        column_widths_pt: Vec<f32>,
+        #[serde(default)]
+        row_heights_pt: Vec<f32>,
+        #[serde(default)]
+        merged_cells: Vec<MergedCell>,
+        #[serde(default)]
+        cell_formats: Vec<Vec<TableCellFormat>>,
     },
     Chart {
         title: String,
@@ -270,6 +401,13 @@ pub enum InlineElement {
         text: String,
     },
 }
+
+fn default_table_cell_width() -> f32 { 90.0 }
+fn default_table_row_height() -> f32 { 26.0 }
+fn default_table_border_width() -> f32 { 1.0 }
+fn default_table_border_color() -> [u8; 3] { [150, 150, 150] }
+fn default_true() -> bool { true }
+fn default_table_cell_font_size() -> f32 { 10.0 }
 
 impl InlineElement {
     pub fn plain_text(&self) -> String {
@@ -332,6 +470,8 @@ pub struct Paragraph {
     pub space_after: f32,
     #[serde(default)]
     pub break_before: BreakBefore,
+    #[serde(default)]
+    pub break_change: Option<ChangeMark>,
 }
 
 impl Default for Paragraph {
@@ -345,6 +485,7 @@ impl Default for Paragraph {
             space_before: 0.0,
             space_after: 0.0,
             break_before: BreakBefore::None,
+            break_change: None,
         }
     }
 }
@@ -360,6 +501,10 @@ pub struct Document {
     pub footer: String,
     #[serde(default)]
     pub page_numbers: bool,
+    #[serde(default)]
+    pub track_changes: bool,
+    #[serde(default)]
+    pub comments: Vec<ReviewComment>,
 }
 
 impl Default for Document {
@@ -370,11 +515,39 @@ impl Default for Document {
             header: String::new(),
             footer: String::new(),
             page_numbers: false,
+            track_changes: false,
+            comments: Vec::new(),
         }
     }
 }
 
 impl Document {
+    fn comments_inserted_at(&mut self, position: usize, count: usize) {
+        if count == 0 { return; }
+        for comment in &mut self.comments {
+            if position <= comment.start {
+                comment.start += count;
+                comment.end += count;
+            } else if position < comment.end {
+                comment.end += count;
+            }
+        }
+    }
+
+    fn comments_deleted_range(&mut self, start: usize, end: usize) {
+        if start >= end { return; }
+        let count = end - start;
+        let map = |position: usize| {
+            if position <= start { position }
+            else if position >= end { position - count }
+            else { start }
+        };
+        for comment in &mut self.comments {
+            comment.start = map(comment.start);
+            comment.end = map(comment.end).max(comment.start);
+        }
+    }
+
     pub fn from_text(text: &str, style: TextStyle) -> Self {
         let mut document = Self::default();
         document.paragraphs.clear();
@@ -387,6 +560,7 @@ impl Document {
                         style,
                         hyperlink: None,
                         element: None,
+                        change: None,
                     })
                     .collect(),
                 ..Paragraph::default()
@@ -435,11 +609,19 @@ impl Document {
     }
 
     pub fn word_count(&self) -> usize {
-        self.plain_text().split_whitespace().count()
+        self.paragraphs
+            .iter()
+            .map(|paragraph| paragraph.chars.iter()
+                .filter(|styled| styled.change != Some(ChangeMark::Deleted))
+                .map(|styled| styled.ch).collect::<String>())
+            .collect::<Vec<_>>()
+            .join(" ")
+            .split_whitespace()
+            .count()
     }
 
     pub fn char_count(&self) -> usize {
-        self.paragraphs.iter().map(|p| p.chars.len()).sum()
+        self.paragraphs.iter().map(|p| p.chars.iter().filter(|styled| styled.change != Some(ChangeMark::Deleted)).count()).sum()
     }
 
     pub fn location(&self, mut position: usize) -> (usize, usize) {
@@ -468,6 +650,7 @@ impl Document {
             match ch {
                 '\r' => {}
                 '\n' => {
+                    self.comments_inserted_at(position, 1);
                     let (p, local) = self.location(position);
                     let tail = self.paragraphs[p].chars.split_off(local);
                     let format = self.paragraphs[p].clone();
@@ -482,11 +665,13 @@ impl Document {
                             space_before: format.space_before,
                             space_after: format.space_after,
                             break_before: BreakBefore::None,
+                            break_change: if self.track_changes { Some(ChangeMark::Inserted) } else { None },
                         },
                     );
                     position += 1;
                 }
                 _ => {
+                    self.comments_inserted_at(position, 1);
                     let (p, local) = self.location(position);
                     self.paragraphs[p].chars.insert(
                         local,
@@ -495,6 +680,7 @@ impl Document {
                             style,
                             hyperlink: None,
                             element: None,
+                            change: None,
                         },
                     );
                     position += 1;
@@ -509,6 +695,7 @@ impl Document {
         if start == end {
             return start;
         }
+        self.comments_deleted_range(start, end);
         let (start_p, start_local) = self.location(start);
         let (end_p, end_local) = self.location(end);
         if start_p == end_p {
@@ -520,6 +707,81 @@ impl Document {
             self.paragraphs.drain(start_p + 1..=end_p);
         }
         start
+    }
+
+    pub fn mark_change(&mut self, start: usize, end: usize, change: ChangeMark) {
+        let start = start.min(self.len());
+        let end = end.min(self.len());
+        for position in start..end {
+            let (paragraph, local) = self.location(position);
+            if local == self.paragraphs.get(paragraph).map_or(usize::MAX, |p| p.chars.len())
+                && paragraph + 1 < self.paragraphs.len()
+            {
+                self.paragraphs[paragraph + 1].break_change = Some(change);
+            } else if let Some(styled) = self.paragraphs.get_mut(paragraph).and_then(|p| p.chars.get_mut(local)) {
+                styled.change = Some(change);
+            }
+        }
+    }
+
+    pub fn mark_deleted_range(&mut self, start: usize, end: usize) -> usize {
+        let start = start.min(self.len());
+        let end = end.min(self.len());
+        let inserted: Vec<usize> = (start..end)
+            .filter(|position| {
+                let (paragraph, local) = self.location(*position);
+                self.paragraphs.get(paragraph).and_then(|p| p.chars.get(local))
+                    .is_some_and(|styled| styled.change == Some(ChangeMark::Inserted))
+            })
+            .collect();
+        let inserted_breaks: Vec<usize> = (start..end).filter(|position| {
+            let (paragraph, local) = self.location(*position);
+            local == self.paragraphs.get(paragraph).map_or(usize::MAX, |p| p.chars.len())
+                && self.paragraphs.get(paragraph + 1).is_some_and(|p| p.break_change == Some(ChangeMark::Inserted))
+        }).collect();
+        let mut physical: Vec<usize> = inserted.iter().chain(&inserted_breaks).copied().collect();
+        physical.sort_unstable();
+        physical.dedup();
+        let before_end = physical.iter().filter(|position| **position < end).count();
+        for position in physical.into_iter().rev() { self.delete_range(position, position + 1); }
+        let new_end = end.saturating_sub(before_end);
+        self.mark_change(start, new_end, ChangeMark::Deleted);
+        new_end
+    }
+
+    pub fn accept_changes(&mut self) {
+        let mut positions = Vec::new();
+        let mut base = 0;
+        for paragraph in &self.paragraphs {
+            for (local, styled) in paragraph.chars.iter().enumerate() {
+                if styled.change == Some(ChangeMark::Deleted) { positions.push(base + local); }
+            }
+            if paragraph.break_change == Some(ChangeMark::Deleted) && base > 0 { positions.push(base - 1); }
+            base += paragraph.chars.len() + 1;
+        }
+        for position in positions.into_iter().rev() { self.delete_range(position, position + 1); }
+        for paragraph in &mut self.paragraphs { paragraph.break_change = None; for styled in &mut paragraph.chars { styled.change = None; } }
+    }
+
+    pub fn has_tracked_changes(&self) -> bool {
+        self.paragraphs.iter().any(|paragraph| {
+            paragraph.break_change.is_some()
+                || paragraph.chars.iter().any(|styled| styled.change.is_some())
+        })
+    }
+
+    pub fn reject_changes(&mut self) {
+        let mut positions = Vec::new();
+        let mut base = 0;
+        for paragraph in &self.paragraphs {
+            for (local, styled) in paragraph.chars.iter().enumerate() {
+                if styled.change == Some(ChangeMark::Inserted) { positions.push(base + local); }
+            }
+            if paragraph.break_change == Some(ChangeMark::Inserted) && base > 0 { positions.push(base - 1); }
+            base += paragraph.chars.len() + 1;
+        }
+        for position in positions.into_iter().rev() { self.delete_range(position, position + 1); }
+        for paragraph in &mut self.paragraphs { paragraph.break_change = None; for styled in &mut paragraph.chars { styled.change = None; } }
     }
 
     pub fn apply_style(&mut self, start: usize, end: usize, update: impl Fn(&mut TextStyle)) {
@@ -752,6 +1014,7 @@ impl Document {
         if self.paragraphs.is_empty() {
             self.paragraphs.push(Paragraph::default());
         }
+        self.paragraphs[0].break_change = None;
         for p in &mut self.paragraphs {
             p.indent = p.indent.min(8);
             if !p.line_spacing.is_finite() || p.line_spacing <= 0.0 {
@@ -798,6 +1061,11 @@ impl Document {
                 }
             }
         }
+        let document_len = self.len();
+        for comment in &mut self.comments {
+            comment.start = comment.start.min(document_len);
+            comment.end = comment.end.min(document_len).max(comment.start);
+        }
         if let PageSize::Custom {
             width_pt,
             height_pt,
@@ -839,6 +1107,7 @@ impl Document {
                     style,
                     hyperlink: None,
                     element: None,
+                    change: None,
                 });
         }
     }
@@ -961,6 +1230,21 @@ mod tests {
             6,
             InlineElement::Table {
                 cells: vec![vec!["A".into(), "B".into()], vec!["1".into(), "2".into()]],
+                style: TableStyle::Grid,
+                header_row: true,
+                total_row: false,
+                first_column: false,
+                last_column: false,
+                banded_rows: true,
+                banded_columns: false,
+                cell_width_pt: 90.0,
+                row_height_pt: 26.0,
+                border_width_pt: 1.0,
+                border_color: [150, 150, 150],
+                column_widths_pt: Vec::new(),
+                row_heights_pt: Vec::new(),
+                merged_cells: Vec::new(),
+                cell_formats: Vec::new(),
             },
             TextStyle::default(),
         );
@@ -1041,6 +1325,8 @@ mod tests {
                 title: "Test".into(),
                 labels: vec!["A".into()],
                 values: vec![f32::NAN],
+                kind: ChartKind::Column,
+                colors: vec![[0, 0, 0]],
             },
             TextStyle::default(),
         );

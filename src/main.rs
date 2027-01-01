@@ -3,6 +3,7 @@ mod document;
 mod editor;
 mod file;
 mod fonts;
+mod proofing;
 
 use app::RustWordApp;
 

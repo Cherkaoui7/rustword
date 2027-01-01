@@ -1,0 +1,11 @@
+French spelling data
+
+Files: fr_FR.dic and fr_FR.aff
+Source: https://github.com/ONLYOFFICE/dictionaries/tree/master/fr_FR
+The dictionary identifies itself as the French classic orthographic dictionary
+v7.0 by Olivier R. and is licensed under the Mozilla Public License 2.0.
+The license text is in MPL-2.0.txt.
+
+RustWord includes these files unchanged and loads them locally for French
+spelling suggestions. The English dictionary has its own attribution in
+README_en_US.txt.

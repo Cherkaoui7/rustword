@@ -1,6 +1,6 @@
 use crate::document::{
-    Align, BreakBefore, Document, FontFamily, InlineElement, ListStyle, PageOrientation, PageSize,
-    Paragraph, TextStyle,
+    Align, BreakBefore, ChangeMark, Document, FontFamily, InlineElement, ListStyle,
+    PageOrientation, PageSize, Paragraph, TextStyle,
 };
 use base64::Engine;
 use regex::Regex;
@@ -183,6 +183,7 @@ pub fn export_rtf(document: &Document) -> String {
             out.push_str("\\f0\\fs22");
         }
         for styled in &paragraph.chars {
+            if styled.change == Some(ChangeMark::Deleted) { continue; }
             if let Some(element) = &styled.element {
                 if let InlineElement::Image {
                     pixel_width,
@@ -234,7 +235,9 @@ pub fn export_rtf(document: &Document) -> String {
             out.push_str(&rtf_escape(&styled.ch.to_string()));
             out.push('}');
         }
-        if index + 1 < document.paragraphs.len() {
+        if index + 1 < document.paragraphs.len()
+            && document.paragraphs[index + 1].break_change != Some(ChangeMark::Deleted)
+        {
             out.push_str("\\par\n");
         }
     }
@@ -794,6 +797,7 @@ pub fn export_html(document: &Document) -> String {
             paragraph_open = true;
         }
         for styled in &paragraph.chars {
+            if styled.change == Some(ChangeMark::Deleted) { continue; }
             if let Some(element) = &styled.element {
                 if matches!(
                     element,
@@ -915,7 +919,7 @@ fn html_escape(text: &str) -> String {
 fn export_plain_text(document: &Document) -> String {
     let mut output = String::new();
     for (index, paragraph) in document.paragraphs.iter().enumerate() {
-        if index > 0 {
+        if index > 0 && paragraph.break_change != Some(ChangeMark::Deleted) {
             output.push('\n');
         }
         if let Some(marker) = document.list_marker(index) {
@@ -923,6 +927,7 @@ fn export_plain_text(document: &Document) -> String {
             output.push('\t');
         }
         for styled in &paragraph.chars {
+            if styled.change == Some(ChangeMark::Deleted) { continue; }
             if let Some(element) = &styled.element {
                 output.push_str(&element.plain_text());
             } else {
@@ -986,22 +991,24 @@ fn inline_element_html(element: &InlineElement) -> String {
             };
             format!("<svg width=\"{width_pt}pt\" height=\"{height_pt}pt\" viewBox=\"0 0 100 60\" role=\"img\">{shape}</svg>")
         }
-        InlineElement::Table { cells, style } => {
+        InlineElement::Table { cells, style, cell_width_pt, row_height_pt, border_width_pt, border_color, .. } => {
+            let border = format!("{}px solid rgb({},{},{})", border_width_pt.max(0.0), border_color[0], border_color[1], border_color[2]);
             let mut table = String::from("<table style=\"border-collapse:collapse\">");
             for (row_index, row) in cells.iter().enumerate() {
                 table.push_str("<tr>");
                 for cell in row {
+                    let dimensions = format!("width:{cell_width_pt}pt;height:{row_height_pt}pt;");
                     if row_index == 0 && *style != crate::document::TableStyle::Plain {
                         let background = if *style == crate::document::TableStyle::Accent { "#235dab" } else { "#e2ecf9" };
                         let color = if *style == crate::document::TableStyle::Accent { "color:white;" } else { "" };
                         table.push_str(&format!(
-                            "<th style=\"border:1px solid #969696;padding:5px;background:{background};{color}\">{}</th>", html_escape(cell)
+                            "<th style=\"border:{border};{dimensions}padding:5px;background:{background};{color}\">{}</th>", html_escape(cell)
                         ));
                     } else {
                         let background = if *style == crate::document::TableStyle::Banded && row_index % 2 == 0 { "background:#eff4fb;" } else { "" };
-                        let border = if *style == crate::document::TableStyle::Plain { "" } else { "border:1px solid #969696;" };
+                        let cell_border = if *border_width_pt <= 0.0 || *style == crate::document::TableStyle::Plain { String::new() } else { format!("border:{border};") };
                         table.push_str(&format!(
-                            "<td style=\"{border}padding:5px;{background}\">{}</td>", html_escape(cell)
+                            "<td style=\"{cell_border}{dimensions}padding:5px;{background}\">{}</td>", html_escape(cell)
                         ));
                     }
                 }
@@ -1217,6 +1224,21 @@ mod tests {
                     vec!["Name".into(), "Value".into()],
                     vec!["A".into(), "1".into()],
                 ],
+                style: crate::document::TableStyle::Grid,
+                header_row: true,
+                total_row: false,
+                first_column: false,
+                last_column: false,
+                banded_rows: true,
+                banded_columns: false,
+                cell_width_pt: 90.0,
+                row_height_pt: 26.0,
+                border_width_pt: 1.0,
+                border_color: [150, 150, 150],
+                column_widths_pt: Vec::new(),
+                row_heights_pt: Vec::new(),
+                merged_cells: Vec::new(),
+                cell_formats: Vec::new(),
             },
             TextStyle::default(),
         );
