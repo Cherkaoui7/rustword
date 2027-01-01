@@ -515,6 +515,13 @@ pub struct IndexEntry {
     pub page: usize,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DocumentVersion {
+    pub label: String,
+    pub created_at: String,
+    pub content_json: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Document {
     pub paragraphs: Vec<Paragraph>,
@@ -536,6 +543,8 @@ pub struct Document {
     pub academic_notes: Vec<AcademicNote>,
     #[serde(default)]
     pub index_entries: Vec<IndexEntry>,
+    #[serde(default)]
+    pub versions: Vec<DocumentVersion>,
 }
 
 impl Default for Document {
@@ -551,6 +560,7 @@ impl Default for Document {
             citation_sources: Vec::new(),
             academic_notes: Vec::new(),
             index_entries: Vec::new(),
+            versions: Vec::new(),
         }
     }
 }

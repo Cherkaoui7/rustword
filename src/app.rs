@@ -1,6 +1,6 @@
 use crate::document::{
-    AcademicNote, Align, BreakBefore, ChangeMark, ChartKind, CitationSource, DiagramLayout, Document, FontFamily, IconKind,
-    IndexEntry,
+    AcademicNote, Align, BreakBefore, ChangeMark, ChartKind, CitationSource, DiagramLayout, Document,
+    DocumentVersion, FontFamily, IconKind, IndexEntry,
     InlineElement, ListStyle, MergedCell, PageLayout, PageOrientation, PageSize, ReviewComment, ShapeKind,
     TableCellAlignment, TableCellFormat, TableCellVerticalAlignment,
     TableStyle, TextStyle, ordered,
@@ -33,6 +33,7 @@ enum Tab {
     View,
     Review,
     References,
+    Collaboration,
 }
 
 #[derive(Clone, Copy)]
@@ -366,6 +367,11 @@ pub struct RustWordApp {
     source_title: String,
     source_year: String,
     source_publisher: String,
+    collaboration: Option<crate::collaboration::Session>,
+    collaboration_port: u16,
+    collaboration_address: String,
+    collaboration_last_sent: Option<Document>,
+    show_version_history: bool,
     texture_cache: HashMap<u64, (egui::TextureHandle, Arc<Vec<u8>>)>,
 }
 
@@ -475,6 +481,11 @@ impl RustWordApp {
             source_title: String::new(),
             source_year: String::new(),
             source_publisher: String::new(),
+            collaboration: None,
+            collaboration_port: 47831,
+            collaboration_address: String::new(),
+            collaboration_last_sent: None,
+            show_version_history: false,
             texture_cache: HashMap::new(),
         }
     }
@@ -1670,6 +1681,92 @@ impl RustWordApp {
         self.refresh_dirty();
     }
 
+    fn begin_suggestion(&mut self) {
+        self.begin_comment();
+        self.comment_draft = "Suggestion: ".to_owned();
+    }
+
+    fn start_collaboration_host(&mut self) {
+        match crate::collaboration::Session::host(self.collaboration_port) {
+            Ok(session) => {
+                self.collaboration = Some(session);
+                self.collaboration_last_sent = None;
+                self.set_notice("Document sharing is ready. Give the other editor this computer's LAN address and port.", false);
+            }
+            Err(error) => self.set_notice(error, true),
+        }
+    }
+
+    fn join_collaboration(&mut self) {
+        match crate::collaboration::Session::join(&self.collaboration_address) {
+            Ok(session) => {
+                self.collaboration = Some(session);
+                self.collaboration_last_sent = None;
+                self.set_notice("Connected to the shared document.", false);
+            }
+            Err(error) => self.set_notice(error, true),
+        }
+    }
+
+    fn sync_collaboration(&mut self, ctx: &egui::Context) {
+        let received = self.collaboration.as_ref().and_then(|session| session.receive_latest());
+        if let Some(document) = received.filter(|document| document != &self.document) {
+            self.document = document;
+            self.caret = self.caret.min(self.document.len());
+            self.anchor = None;
+            self.selected_block = None;
+            self.selected_table_cell = None;
+            self.undo.clear();
+            self.redo.clear();
+            self.refresh_dirty();
+            self.collaboration_last_sent = Some(self.document.clone());
+            self.set_notice("A collaborator updated the shared document.", false);
+        }
+        if let Some(session) = &self.collaboration {
+            let current = self.document.clone();
+            if !session.awaiting_initial()
+                && self.collaboration_last_sent.as_ref() != Some(&current)
+                && session.send(current.clone())
+            {
+                self.collaboration_last_sent = Some(current);
+            }
+            ctx.request_repaint_after(std::time::Duration::from_millis(80));
+        }
+    }
+
+    fn save_version(&mut self, label: String) {
+        let mut content = self.document.clone();
+        content.versions.clear();
+        match serde_json::to_string(&content) {
+            Ok(content_json) => {
+                self.document.versions.push(DocumentVersion {
+                    label: if label.trim().is_empty() { "Version".into() } else { label.trim().to_owned() },
+                    created_at: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+                    content_json,
+                });
+                self.refresh_dirty();
+            }
+            Err(error) => self.set_notice(format!("Could not create version: {error}"), true),
+        }
+    }
+
+    fn restore_version(&mut self, index: usize) {
+        let Some(version) = self.document.versions.get(index).cloned() else { return };
+        match serde_json::from_str::<Document>(&version.content_json) {
+            Ok(mut restored) => {
+                self.record_history();
+                restored.versions = self.document.versions.clone();
+                self.document = restored;
+                self.caret = self.caret.min(self.document.len());
+                self.anchor = None;
+                self.refresh_dirty();
+                self.collaboration_last_sent = None;
+                self.set_notice(format!("Restored {}", version.label), false);
+            }
+            Err(error) => self.set_notice(format!("Could not restore this version: {error}"), true),
+        }
+    }
+
     fn reject_changes(&mut self) {
         if !self.document.has_tracked_changes() { return; }
         self.record_history();
@@ -2137,6 +2234,9 @@ impl RustWordApp {
         let Some(path) = self.path.clone() else {
             return false;
         };
+        if self.dirty {
+            self.save_version(format!("Saved {}", chrono::Local::now().format("%Y-%m-%d %H:%M")));
+        }
         match file::save(&path, &self.document) {
             Ok(()) => {
                 self.clean_document = Some(self.document.clone());
@@ -2194,6 +2294,7 @@ impl RustWordApp {
             || self.show_comments
             || self.show_compare
             || self.reference_dialog.is_some()
+            || self.show_version_history
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
@@ -2369,6 +2470,7 @@ impl RustWordApp {
                         (Tab::View, "View"),
                         (Tab::Review, "Review"),
                         (Tab::References, "References"),
+                        (Tab::Collaboration, "Collaborate"),
                     ] {
                         let selected = self.tab == tab && self.show_ribbon;
                         let button = Button::new(RichText::new(label).size(13.5))
@@ -2424,6 +2526,7 @@ impl RustWordApp {
             Tab::View => ("ribbon-view", ribbon_row_width(&VIEW_GROUPS), VIEW_RIBBON_HEIGHT),
             Tab::Review => ("ribbon-review", ribbon_row_width(&REVIEW_GROUPS), REVIEW_RIBBON_HEIGHT),
             Tab::References => ("ribbon-references", ribbon_row_width(&REFERENCES_GROUPS), REFERENCES_RIBBON_HEIGHT),
+            Tab::Collaboration => ("ribbon-collaboration", ribbon_row_width(&COLLABORATION_GROUPS), COLLABORATION_RIBBON_HEIGHT),
         };
         egui::TopBottomPanel::top("ribbon")
             .exact_height(content_height + 2.0 * RIBBON_MARGIN_Y)
@@ -2449,6 +2552,7 @@ impl RustWordApp {
                                 Tab::View => self.view_ribbon(ui),
                                 Tab::Review => self.review_ribbon(ui),
                                 Tab::References => self.references_ribbon(ui),
+                                Tab::Collaboration => self.collaboration_ribbon(ui),
                             }
                         });
                     });
@@ -3462,6 +3566,65 @@ impl RustWordApp {
         });
     }
 
+    fn collaboration_ribbon(&mut self, ui: &mut egui::Ui) {
+        const H: f32 = COLLABORATION_RIBBON_HEIGHT;
+        ribbon_group(ui, "Share document", COLLABORATION_GROUPS[0], H, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Port");
+                ui.add(egui::DragValue::new(&mut self.collaboration_port).range(1024..=65535));
+                if ui.button("Host").clicked() { self.start_collaboration_host(); }
+            });
+            ui.horizontal(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut self.collaboration_address).desired_width(150.0).hint_text("address:port"));
+                if ui.button("Join").clicked() { self.join_collaboration(); }
+            });
+            ui.label("Share your LAN IP and port with the other editor.");
+        });
+        ribbon_divider(ui);
+        ribbon_group(ui, "Live session", COLLABORATION_GROUPS[1], H, |ui| {
+            ui.vertical(|ui| {
+                if let Some(session) = &self.collaboration {
+                    ui.label(if session.connected() { "Connected · syncing document" } else { "Waiting for a collaborator…" });
+                    ui.label(session.description());
+                    if ui.button("Stop sharing").clicked() {
+                        self.collaboration = None;
+                        self.collaboration_last_sent = None;
+                    }
+                } else {
+                    ui.label("No active session");
+                }
+                ui.label("Syncs the full document; simultaneous edits use last update received.");
+            });
+        });
+        ribbon_divider(ui);
+        ribbon_group(ui, "Comments and changes", COLLABORATION_GROUPS[2], H, |ui| {
+            ui.horizontal(|ui| {
+                if ui.selectable_label(self.document.track_changes, "Track modifications").clicked() {
+                    let before = self.snapshot();
+                    self.document.track_changes = !self.document.track_changes;
+                    self.undo.push(before);
+                    self.redo.clear();
+                    self.refresh_dirty();
+                }
+            });
+            ui.horizontal(|ui| {
+                if ui.button("Add comment").clicked() { self.begin_comment(); }
+                if ui.button("Add suggestion").clicked() { self.begin_suggestion(); }
+                if ui.button("View comments").clicked() { self.show_comments = true; }
+            });
+        });
+        ribbon_divider(ui);
+        ribbon_group(ui, "Version history", COLLABORATION_GROUPS[3], H, |ui| {
+            ui.horizontal(|ui| {
+                if ui.button("Save version").clicked() {
+                    self.save_version(format!("Version {}", self.document.versions.len() + 1));
+                }
+                if ui.button("History").clicked() { self.show_version_history = true; }
+            });
+            ui.label(format!("{} saved version(s)", self.document.versions.len()));
+        });
+    }
+
     fn mark_heading(&mut self, level: u8) {
         let (start, end) = self.selection();
         let (start, end) = if self.has_selection() { (start, end) } else { (self.caret, self.caret) };
@@ -4376,6 +4539,42 @@ impl RustWordApp {
             }
             if !open { self.show_comments = false; }
         }
+        if self.show_version_history {
+            let mut open = true;
+            let mut restore = None;
+            let versions = self.document.versions.clone();
+            egui::Window::new("Version history")
+                .open(&mut open)
+                .resizable(true)
+                .default_width(480.0)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.label("Versions are created when you save and when you choose Save version.");
+                    ui.separator();
+                    if versions.is_empty() {
+                        ui.label("No saved versions yet.");
+                    } else {
+                        egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                            for (index, version) in versions.iter().enumerate().rev() {
+                                ui.horizontal(|ui| {
+                                    ui.vertical(|ui| {
+                                        ui.label(RichText::new(&version.label).strong());
+                                        ui.label(version.created_at.as_str());
+                                    });
+                                    if ui.button("Restore").clicked() { restore = Some(index); }
+                                });
+                                ui.separator();
+                            }
+                        });
+                    }
+                });
+            if let Some(index) = restore {
+                self.restore_version(index);
+                self.show_version_history = false;
+            } else if !open {
+                self.show_version_history = false;
+            }
+        }
         if self.show_compare {
             let mut open = true;
             egui::Window::new("Compare documents")
@@ -4470,6 +4669,7 @@ impl eframe::App for RustWordApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.sync_collaboration(ctx);
         if ctx.input(|input| input.viewport().close_requested()) && self.dirty {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             if self.pending.is_none() {
@@ -4674,12 +4874,14 @@ const LAYOUT_GROUPS: [f32; 3] = [324.0, 158.0, 148.0];
 const VIEW_GROUPS: [f32; 3] = [334.0, 356.0, 176.0];
 const REVIEW_GROUPS: [f32; 3] = [184.0, 230.0, 150.0];
 const REFERENCES_GROUPS: [f32; 5] = [186.0, 154.0, 166.0, 162.0, 112.0];
+const COLLABORATION_GROUPS: [f32; 4] = [300.0, 240.0, 258.0, 160.0];
 const HOME_RIBBON_HEIGHT: f32 = 80.0;
 const INSERT_RIBBON_HEIGHT: f32 = 170.0;
 const LAYOUT_RIBBON_HEIGHT: f32 = 80.0;
 const VIEW_RIBBON_HEIGHT: f32 = 48.0;
 const REVIEW_RIBBON_HEIGHT: f32 = 120.0;
 const REFERENCES_RIBBON_HEIGHT: f32 = 88.0;
+const COLLABORATION_RIBBON_HEIGHT: f32 = 100.0;
 const LIGHT_CANVAS_BACKDROP: Color32 = Color32::from_rgb(232, 235, 240);
 const DARK_CANVAS_BACKDROP: Color32 = Color32::from_rgb(38, 42, 49);
 const LIGHT_CANVAS_GRID: Color32 = Color32::from_rgb(214, 220, 229);

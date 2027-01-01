@@ -1,4 +1,5 @@
 mod app;
+mod collaboration;
 mod document;
 mod editor;
 mod file;
