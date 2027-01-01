@@ -465,6 +465,8 @@ pub struct Paragraph {
     pub indent: u8,
     pub line_spacing: f32,
     #[serde(default)]
+    pub heading_level: Option<u8>,
+    #[serde(default)]
     pub space_before: f32,
     #[serde(default)]
     pub space_after: f32,
@@ -482,12 +484,35 @@ impl Default for Paragraph {
             list: ListStyle::None,
             indent: 0,
             line_spacing: 1.25,
+            heading_level: None,
             space_before: 0.0,
             space_after: 0.0,
             break_before: BreakBefore::None,
             break_change: None,
         }
     }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CitationSource {
+    pub author: String,
+    pub title: String,
+    pub year: String,
+    #[serde(default)]
+    pub publisher: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AcademicNote {
+    pub endnote: bool,
+    pub number: usize,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct IndexEntry {
+    pub term: String,
+    pub page: usize,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -505,6 +530,12 @@ pub struct Document {
     pub track_changes: bool,
     #[serde(default)]
     pub comments: Vec<ReviewComment>,
+    #[serde(default)]
+    pub citation_sources: Vec<CitationSource>,
+    #[serde(default)]
+    pub academic_notes: Vec<AcademicNote>,
+    #[serde(default)]
+    pub index_entries: Vec<IndexEntry>,
 }
 
 impl Default for Document {
@@ -517,6 +548,9 @@ impl Default for Document {
             page_numbers: false,
             track_changes: false,
             comments: Vec::new(),
+            citation_sources: Vec::new(),
+            academic_notes: Vec::new(),
+            index_entries: Vec::new(),
         }
     }
 }
@@ -662,6 +696,7 @@ impl Document {
                             list: format.list,
                             indent: format.indent,
                             line_spacing: format.line_spacing,
+                            heading_level: format.heading_level,
                             space_before: format.space_before,
                             space_after: format.space_after,
                             break_before: BreakBefore::None,

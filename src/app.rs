@@ -1,5 +1,6 @@
 use crate::document::{
-    Align, BreakBefore, ChangeMark, ChartKind, DiagramLayout, Document, FontFamily, IconKind,
+    AcademicNote, Align, BreakBefore, ChangeMark, ChartKind, CitationSource, DiagramLayout, Document, FontFamily, IconKind,
+    IndexEntry,
     InlineElement, ListStyle, MergedCell, PageLayout, PageOrientation, PageSize, ReviewComment, ShapeKind,
     TableCellAlignment, TableCellFormat, TableCellVerticalAlignment,
     TableStyle, TextStyle, ordered,
@@ -31,6 +32,7 @@ enum Tab {
     Layout,
     View,
     Review,
+    References,
 }
 
 #[derive(Clone, Copy)]
@@ -106,6 +108,15 @@ enum InsertDialog {
     TextBox,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReferenceDialog {
+    Footnote,
+    Endnote,
+    Citation,
+    FigureCaption,
+    TableCaption,
+}
+
 #[derive(Clone, Copy)]
 enum TableOperation {
     InsertRow(usize),
@@ -125,6 +136,15 @@ fn is_supported_link(url: &str) -> bool {
 
 fn chars_match_ignore_case(left: char, right: char) -> bool {
     left == right || left.to_lowercase().eq(right.to_lowercase())
+}
+
+fn caption_count(document: &Document, label: &str) -> usize {
+    let prefix = format!("{label} ");
+    document.plain_text().lines().filter(|line| {
+        line.trim_start().strip_prefix(&prefix)
+            .and_then(|rest| rest.split_once(':'))
+            .is_some_and(|(number, _)| !number.is_empty() && number.chars().all(|ch| ch.is_ascii_digit()))
+    }).count()
 }
 
 struct Notice {
@@ -340,6 +360,12 @@ pub struct RustWordApp {
     comment_anchor: (usize, usize),
     show_compare: bool,
     compare_document: Option<Document>,
+    reference_dialog: Option<ReferenceDialog>,
+    reference_text: String,
+    source_author: String,
+    source_title: String,
+    source_year: String,
+    source_publisher: String,
     texture_cache: HashMap<u64, (egui::TextureHandle, Arc<Vec<u8>>)>,
 }
 
@@ -443,6 +469,12 @@ impl RustWordApp {
             comment_anchor: (0, 0),
             show_compare: false,
             compare_document: None,
+            reference_dialog: None,
+            reference_text: String::new(),
+            source_author: String::new(),
+            source_title: String::new(),
+            source_year: String::new(),
+            source_publisher: String::new(),
             texture_cache: HashMap::new(),
         }
     }
@@ -2161,6 +2193,7 @@ impl RustWordApp {
             || self.show_find_replace
             || self.show_comments
             || self.show_compare
+            || self.reference_dialog.is_some()
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
@@ -2335,6 +2368,7 @@ impl RustWordApp {
                         (Tab::Layout, "Layout"),
                         (Tab::View, "View"),
                         (Tab::Review, "Review"),
+                        (Tab::References, "References"),
                     ] {
                         let selected = self.tab == tab && self.show_ribbon;
                         let button = Button::new(RichText::new(label).size(13.5))
@@ -2389,6 +2423,7 @@ impl RustWordApp {
             ),
             Tab::View => ("ribbon-view", ribbon_row_width(&VIEW_GROUPS), VIEW_RIBBON_HEIGHT),
             Tab::Review => ("ribbon-review", ribbon_row_width(&REVIEW_GROUPS), REVIEW_RIBBON_HEIGHT),
+            Tab::References => ("ribbon-references", ribbon_row_width(&REFERENCES_GROUPS), REFERENCES_RIBBON_HEIGHT),
         };
         egui::TopBottomPanel::top("ribbon")
             .exact_height(content_height + 2.0 * RIBBON_MARGIN_Y)
@@ -2413,6 +2448,7 @@ impl RustWordApp {
                                 Tab::Layout => self.layout_ribbon(ui),
                                 Tab::View => self.view_ribbon(ui),
                                 Tab::Review => self.review_ribbon(ui),
+                                Tab::References => self.references_ribbon(ui),
                             }
                         });
                     });
@@ -3381,6 +3417,203 @@ impl RustWordApp {
         });
     }
 
+    fn references_ribbon(&mut self, ui: &mut egui::Ui) {
+        const H: f32 = REFERENCES_RIBBON_HEIGHT;
+        ribbon_group(ui, "Table of contents", REFERENCES_GROUPS[0], H, |ui| {
+            ui.vertical(|ui| {
+                ui.menu_button("Mark heading", |ui| {
+                    for (level, title) in [(1, "Heading 1"), (2, "Heading 2"), (3, "Heading 3")] {
+                        if ui.button(title).clicked() {
+                            self.mark_heading(level);
+                            ui.close_menu();
+                        }
+                    }
+                });
+                if ui.button("Insert table of contents").clicked() { self.insert_table_of_contents(); }
+            });
+        });
+        ribbon_divider(ui);
+        ribbon_group(ui, "Notes", REFERENCES_GROUPS[1], H, |ui| {
+            ui.vertical(|ui| {
+                if ui.button("Insert footnote...").clicked() { self.open_reference_dialog(ReferenceDialog::Footnote); }
+                if ui.button("Insert endnote...").clicked() { self.open_reference_dialog(ReferenceDialog::Endnote); }
+            });
+        });
+        ribbon_divider(ui);
+        ribbon_group(ui, "Citations", REFERENCES_GROUPS[2], H, |ui| {
+            ui.vertical(|ui| {
+                if ui.button("Insert citation...").clicked() { self.open_reference_dialog(ReferenceDialog::Citation); }
+                if ui.button("Bibliography").clicked() { self.insert_bibliography(); }
+            });
+        });
+        ribbon_divider(ui);
+        ribbon_group(ui, "Captions", REFERENCES_GROUPS[3], H, |ui| {
+            ui.vertical(|ui| {
+                if ui.button("Figure caption...").clicked() { self.open_reference_dialog(ReferenceDialog::FigureCaption); }
+                if ui.button("Table caption...").clicked() { self.open_reference_dialog(ReferenceDialog::TableCaption); }
+            });
+        });
+        ribbon_divider(ui);
+        ribbon_group(ui, "Index", REFERENCES_GROUPS[4], H, |ui| {
+            ui.vertical(|ui| {
+                if ui.button("Mark entry").clicked() { self.mark_index_entry(); }
+                if ui.button("Insert index").clicked() { self.insert_index(); }
+            });
+        });
+    }
+
+    fn mark_heading(&mut self, level: u8) {
+        let (start, end) = self.selection();
+        let (start, end) = if self.has_selection() { (start, end) } else { (self.caret, self.caret) };
+        let paragraphs = self.document.paragraph_indices(start, end);
+        self.record_history();
+        let heading_level = level.clamp(1, 3);
+        let size = match heading_level { 1 => 20.0, 2 => 16.0, _ => 13.0 };
+        for paragraph in paragraphs {
+            if let Some(current) = self.document.paragraphs.get_mut(paragraph) {
+                current.heading_level = Some(heading_level);
+            }
+            if let Some(current) = self.document.paragraphs.get(paragraph) {
+                let paragraph_start = self.document.global_position(paragraph, 0);
+                let paragraph_end = paragraph_start + current.chars.len();
+                self.document.apply_style(paragraph_start, paragraph_end, |style| {
+                style.bold = true;
+                style.size = size;
+                });
+            }
+        }
+        self.anchor = None;
+        self.refresh_dirty();
+    }
+
+    fn insert_table_of_contents(&mut self) {
+        let mut entries = Vec::new();
+        let mut base = 0usize;
+        for (index, paragraph) in self.document.paragraphs.iter().enumerate() {
+            if let Some(level) = paragraph.heading_level {
+                let title = paragraph.chars.iter().map(|item| item.ch).collect::<String>().trim().to_owned();
+                if !title.is_empty() {
+                    let page = base / 2500 + 1;
+                    entries.push(format!("{}{}  ................................  {}", "  ".repeat(level.saturating_sub(1) as usize), title, page));
+                }
+            }
+            base += paragraph.chars.len() + usize::from(index + 1 < self.document.paragraphs.len());
+        }
+        if entries.is_empty() {
+            self.set_notice("Mark headings with Heading 1, 2, or 3 before building the contents.", true);
+            return;
+        }
+        entries.insert(0, "Table of contents".to_owned());
+        self.insert(format!("{}\n\n", entries.join("\n")));
+    }
+
+    fn open_reference_dialog(&mut self, dialog: ReferenceDialog) {
+        self.reference_text.clear();
+        if dialog == ReferenceDialog::Citation {
+            self.source_author.clear();
+            self.source_title.clear();
+            self.source_year.clear();
+            self.source_publisher.clear();
+        }
+        self.reference_dialog = Some(dialog);
+    }
+
+    fn add_academic_note(&mut self, endnote: bool, text: String) {
+        let number = self.document.academic_notes.iter().filter(|note| note.endnote == endnote).count() + 1;
+        self.insert(format!("[{}]", number));
+        self.document.academic_notes.push(AcademicNote { endnote, number, text: text.clone() });
+        let label = if endnote { "Endnotes" } else { "Footnotes" };
+        let has_section = self.document.plain_text().lines().any(|line| line == label);
+        let suffix = if has_section { format!("\n{}. {}", number, text) } else { format!("\n\n{}\n{}. {}", label, number, text) };
+        let end = self.document.len();
+        self.document.insert_text(end, &suffix, self.typing_style);
+        self.refresh_dirty();
+    }
+
+    fn insert_bibliography(&mut self) {
+        if self.document.citation_sources.is_empty() {
+            self.set_notice("Add a citation source first.", true);
+            return;
+        }
+        let mut sources = self.document.citation_sources.clone();
+        sources.sort_by_key(|source| source.author.to_lowercase());
+        let mut lines = vec!["Bibliography".to_owned()];
+        lines.extend(sources.iter().map(|source| {
+            let publisher = if source.publisher.trim().is_empty() { String::new() } else { format!(" {}.", source.publisher.trim()) };
+            format!("{}. ({}). {}.{}", source.author.trim(), source.year.trim(), source.title.trim(), publisher)
+        }));
+        self.insert(format!("{}\n\n", lines.join("\n")));
+    }
+
+    fn mark_index_entry(&mut self) {
+        if !self.has_selection() {
+            self.set_notice("Select a word or phrase to mark it for the index.", true);
+            return;
+        }
+        let (start, end) = self.selection();
+        let term = self.document.selected_text(start, end).trim().to_owned();
+        if term.is_empty() { return; }
+        if self.document.index_entries.iter().any(|entry| entry.term.eq_ignore_ascii_case(&term)) {
+            self.set_notice("That index entry is already marked.", false);
+            return;
+        }
+        self.record_history();
+        self.document.index_entries.push(IndexEntry { term, page: start / 2500 + 1 });
+        self.refresh_dirty();
+    }
+
+    fn insert_index(&mut self) {
+        if self.document.index_entries.is_empty() {
+            self.set_notice("Mark at least one index entry first.", true);
+            return;
+        }
+        let mut entries = self.document.index_entries.clone();
+        entries.sort_by_key(|entry| entry.term.to_lowercase());
+        let mut lines = vec!["Index".to_owned()];
+        lines.extend(entries.iter().map(|entry| format!("{}  ................................  {}", entry.term, entry.page)));
+        self.insert(format!("{}\n\n", lines.join("\n")));
+    }
+
+    fn apply_reference_dialog(&mut self, dialog: ReferenceDialog) -> bool {
+        match dialog {
+            ReferenceDialog::Footnote | ReferenceDialog::Endnote => {
+                if self.reference_text.trim().is_empty() {
+                    self.set_notice("Enter note text first.", true);
+                    return false;
+                }
+                self.add_academic_note(dialog == ReferenceDialog::Endnote, self.reference_text.trim().to_owned());
+                true
+            }
+            ReferenceDialog::Citation => {
+                if self.source_author.trim().is_empty() || self.source_title.trim().is_empty() || self.source_year.trim().is_empty() {
+                    self.set_notice("Author, title, and year are required.", true);
+                    return false;
+                }
+                let source = CitationSource { author: self.source_author.trim().to_owned(), title: self.source_title.trim().to_owned(), year: self.source_year.trim().to_owned(), publisher: self.source_publisher.trim().to_owned() };
+                self.insert(format!("[{}, {}]", source.author, source.year));
+                self.document.citation_sources.push(source);
+                self.refresh_dirty();
+                true
+            }
+            ReferenceDialog::FigureCaption | ReferenceDialog::TableCaption => {
+                if self.reference_text.trim().is_empty() {
+                    self.set_notice("Enter a caption first.", true);
+                    return false;
+                }
+                let (label, count) = if dialog == ReferenceDialog::TableCaption {
+                    ("Table", caption_count(&self.document, "Table") + 1)
+                } else {
+                    ("Figure", caption_count(&self.document, "Figure") + 1)
+                };
+                let position = self.selected_block.map_or(self.caret, |position| position + 1);
+                self.caret = position.min(self.document.len());
+                self.anchor = None;
+                self.insert(format!("\n{} {}: {}\n", label, count, self.reference_text.trim()));
+                true
+            }
+        }
+    }
+
     fn view_ribbon(&mut self, ui: &mut egui::Ui) {
         ribbon_group(ui, "Zoom", VIEW_GROUPS[0], VIEW_RIBBON_HEIGHT, |ui| {
             ui.horizontal(|ui| {
@@ -4022,6 +4255,55 @@ impl RustWordApp {
                 self.close_insert_dialog();
             }
         }
+        if let Some(dialog) = self.reference_dialog {
+            let title = match dialog {
+                ReferenceDialog::Footnote => "Insert footnote",
+                ReferenceDialog::Endnote => "Insert endnote",
+                ReferenceDialog::Citation => "Insert citation",
+                ReferenceDialog::FigureCaption => "Insert figure caption",
+                ReferenceDialog::TableCaption => "Insert table caption",
+            };
+            let mut open = true;
+            let mut apply = false;
+            let mut cancel = false;
+            egui::Window::new(title)
+                .open(&mut open)
+                .resizable(false)
+                .collapsible(false)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.set_width(390.0);
+                    match dialog {
+                        ReferenceDialog::Footnote | ReferenceDialog::Endnote => {
+                            ui.label("Note text");
+                            ui.add(egui::TextEdit::multiline(&mut self.reference_text).desired_rows(4).desired_width(f32::INFINITY));
+                            ui.label("The note is numbered and added to a notes section at the end of this document.");
+                        }
+                        ReferenceDialog::Citation => {
+                            ui.label("Author"); ui.text_edit_singleline(&mut self.source_author);
+                            ui.label("Title"); ui.text_edit_singleline(&mut self.source_title);
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| { ui.label("Year"); ui.text_edit_singleline(&mut self.source_year); });
+                                ui.vertical(|ui| { ui.label("Publisher"); ui.text_edit_singleline(&mut self.source_publisher); });
+                            });
+                        }
+                        ReferenceDialog::FigureCaption | ReferenceDialog::TableCaption => {
+                            ui.label("Caption text");
+                            ui.text_edit_singleline(&mut self.reference_text);
+                        }
+                    }
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Insert").clicked() { apply = true; }
+                        if ui.button("Cancel").clicked() { cancel = true; }
+                    });
+                });
+            if apply {
+                if self.apply_reference_dialog(dialog) { self.reference_dialog = None; }
+            } else if cancel || !open {
+                self.reference_dialog = None;
+            }
+        }
         if self.show_find_replace {
             let mut open = true;
             let mut next = false;
@@ -4391,11 +4673,13 @@ const INSERT_GROUPS: [f32; 7] = [132.0, 84.0, 188.0, 112.0, 100.0, 412.0, 120.0]
 const LAYOUT_GROUPS: [f32; 3] = [324.0, 158.0, 148.0];
 const VIEW_GROUPS: [f32; 3] = [334.0, 356.0, 176.0];
 const REVIEW_GROUPS: [f32; 3] = [184.0, 230.0, 150.0];
+const REFERENCES_GROUPS: [f32; 5] = [186.0, 154.0, 166.0, 162.0, 112.0];
 const HOME_RIBBON_HEIGHT: f32 = 80.0;
 const INSERT_RIBBON_HEIGHT: f32 = 170.0;
 const LAYOUT_RIBBON_HEIGHT: f32 = 80.0;
 const VIEW_RIBBON_HEIGHT: f32 = 48.0;
 const REVIEW_RIBBON_HEIGHT: f32 = 120.0;
+const REFERENCES_RIBBON_HEIGHT: f32 = 88.0;
 const LIGHT_CANVAS_BACKDROP: Color32 = Color32::from_rgb(232, 235, 240);
 const DARK_CANVAS_BACKDROP: Color32 = Color32::from_rgb(38, 42, 49);
 const LIGHT_CANVAS_GRID: Color32 = Color32::from_rgb(214, 220, 229);
