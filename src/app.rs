@@ -3571,29 +3571,28 @@ impl RustWordApp {
         ribbon_group(ui, "Share document", COLLABORATION_GROUPS[0], H, |ui| {
             ui.horizontal(|ui| {
                 ui.label("Port");
-                ui.add(egui::DragValue::new(&mut self.collaboration_port).range(1024..=65535));
-                if ui.button("Host").clicked() { self.start_collaboration_host(); }
+                ui.add(egui::DragValue::new(&mut self.collaboration_port).range(1024..=65535).speed(1));
+                if ui.button("Host").on_hover_text("Start hosting this document on your local network").clicked() { self.start_collaboration_host(); }
             });
             ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut self.collaboration_address).desired_width(150.0).hint_text("address:port"));
-                if ui.button("Join").clicked() { self.join_collaboration(); }
+                ui.add(egui::TextEdit::singleline(&mut self.collaboration_address).desired_width(145.0).hint_text("192.168.1.20:47831"));
+                if ui.button("Join").on_hover_text("Join with a collaborator's LAN address and port").clicked() { self.join_collaboration(); }
             });
-            ui.label("Share your LAN IP and port with the other editor.");
         });
         ribbon_divider(ui);
         ribbon_group(ui, "Live session", COLLABORATION_GROUPS[1], H, |ui| {
             ui.vertical(|ui| {
                 if let Some(session) = &self.collaboration {
                     ui.label(if session.connected() { "Connected · syncing document" } else { "Waiting for a collaborator…" });
-                    ui.label(session.description());
-                    if ui.button("Stop sharing").clicked() {
+                    ui.label(session.description()).on_hover_text("LAN sharing is active. If both editors change together, the last update received wins.");
+                    if ui.button("Disconnect").clicked() {
                         self.collaboration = None;
                         self.collaboration_last_sent = None;
                     }
                 } else {
                     ui.label("No active session");
                 }
-                ui.label("Syncs the full document; simultaneous edits use last update received.");
+                ui.label(RichText::new("Local network session").weak());
             });
         });
         ribbon_divider(ui);
@@ -3608,9 +3607,8 @@ impl RustWordApp {
                 }
             });
             ui.horizontal(|ui| {
-                if ui.button("Add comment").clicked() { self.begin_comment(); }
-                if ui.button("Add suggestion").clicked() { self.begin_suggestion(); }
-                if ui.button("View comments").clicked() { self.show_comments = true; }
+                if ui.button("Comment…").clicked() { self.begin_comment(); }
+                if ui.button("Suggestion…").clicked() { self.begin_suggestion(); }
             });
         });
         ribbon_divider(ui);
@@ -4874,14 +4872,14 @@ const LAYOUT_GROUPS: [f32; 3] = [324.0, 158.0, 148.0];
 const VIEW_GROUPS: [f32; 3] = [334.0, 356.0, 176.0];
 const REVIEW_GROUPS: [f32; 3] = [184.0, 230.0, 150.0];
 const REFERENCES_GROUPS: [f32; 5] = [186.0, 154.0, 166.0, 162.0, 112.0];
-const COLLABORATION_GROUPS: [f32; 4] = [300.0, 240.0, 258.0, 160.0];
+const COLLABORATION_GROUPS: [f32; 4] = [260.0, 180.0, 220.0, 180.0];
 const HOME_RIBBON_HEIGHT: f32 = 80.0;
 const INSERT_RIBBON_HEIGHT: f32 = 170.0;
 const LAYOUT_RIBBON_HEIGHT: f32 = 80.0;
 const VIEW_RIBBON_HEIGHT: f32 = 48.0;
 const REVIEW_RIBBON_HEIGHT: f32 = 120.0;
 const REFERENCES_RIBBON_HEIGHT: f32 = 88.0;
-const COLLABORATION_RIBBON_HEIGHT: f32 = 100.0;
+const COLLABORATION_RIBBON_HEIGHT: f32 = 84.0;
 const LIGHT_CANVAS_BACKDROP: Color32 = Color32::from_rgb(232, 235, 240);
 const DARK_CANVAS_BACKDROP: Color32 = Color32::from_rgb(38, 42, 49);
 const LIGHT_CANVAS_GRID: Color32 = Color32::from_rgb(214, 220, 229);

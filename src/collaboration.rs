@@ -41,7 +41,7 @@ impl Session {
                 }
             }
         }).map_err(|error| error.to_string())?;
-        Ok(Self { outgoing, incoming, connected, awaiting_initial, stop, worker: Some(worker), description: format!("Hosting on port {port}; share this computer's LAN address and port.") })
+        Ok(Self { outgoing, incoming, connected, awaiting_initial, stop, worker: Some(worker), description: format!("Host · port {port}") })
     }
 
     pub fn join(address: &str) -> Result<Self, String> {
@@ -60,7 +60,7 @@ impl Session {
             bridge(stream, &outgoing_rx, &incoming_tx, &worker_stop);
             worker_connected.store(false, Ordering::Relaxed);
         }).map_err(|error| error.to_string())?;
-        Ok(Self { outgoing, incoming, connected, awaiting_initial, stop, worker: Some(worker), description: format!("Connected to {address}") })
+        Ok(Self { outgoing, incoming, connected, awaiting_initial, stop, worker: Some(worker), description: format!("Peer · {address}") })
     }
 
     pub fn send(&self, document: Document) -> bool {
