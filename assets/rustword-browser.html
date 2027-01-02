@@ -6,32 +6,159 @@
   <title>RustWord browser editor</title>
   <style>
     :root { color-scheme: light; font: 16px system-ui, sans-serif; color: #263244; background: #edf1f6; }
-    body { margin: 0; }
-    header { display:flex; align-items:center; gap:12px; padding:14px 20px; color:white; background:#235dab; }
-    header strong { font-size:20px; }
-    #status { margin-left:auto; font-size:13px; opacity:.9; }
-    main { max-width:1000px; margin:24px auto; padding:0 16px; }
-    .notice { margin:0 0 12px; padding:10px 12px; border:1px solid #d7e0eb; border-radius:8px; background:white; color:#566579; font-size:13px; }
-    textarea { box-sizing:border-box; width:100%; min-height:68vh; resize:vertical; padding:42px 48px; border:1px solid #cbd5e1; border-radius:6px; box-shadow:0 4px 18px #1d35571a; background:white; color:#222c39; font:18px/1.65 Georgia,serif; outline:none; }
-    textarea:focus { border-color:#4784ce; }
-    @media (max-width:600px) { main { margin:12px auto; padding:0 8px; } textarea { padding:24px 18px; font-size:16px; } }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: #edf1f6; }
+    header { display:flex; align-items:center; gap:16px; min-height:64px; padding:12px 24px; color:white; background:#235dab; }
+    header strong { font-size:22px; }
+    header span { font-size:18px; }
+    #status { margin-left:auto; font-size:14px; opacity:.95; }
+    .ribbon-tabs { display:flex; gap:8px; align-items:center; overflow-x:auto; padding:10px 14px 8px; border-bottom:1px solid #cbd5e1; background:#fff; }
+    .ribbon-tab { flex:0 0 auto; min-width:108px; padding:9px 18px; border:0; border-radius:3px 3px 0 0; background:#e7edf5; color:#121820; font:700 17px system-ui,sans-serif; cursor:pointer; }
+    .ribbon-tab:hover { background:#d8e5f5; }
+    .ribbon-tab[aria-selected="true"] { background:#235dab; color:#fff; box-shadow:inset 0 -3px #174b91; }
+    .ribbon { min-height:86px; padding:12px 20px 10px; border-bottom:1px solid #cbd5e1; background:#f8fafc; }
+    .ribbon-panel { display:flex; align-items:center; gap:18px; flex-wrap:wrap; max-width:1200px; margin:0 auto; }
+    .ribbon-panel[hidden] { display:none; }
+    .tool-group { display:flex; align-items:center; gap:8px; min-height:48px; padding-right:18px; border-right:1px solid #cbd5e1; }
+    .tool-group:last-child { border-right:0; }
+    .group-label { display:block; width:100%; margin-bottom:3px; color:#64748b; font-size:12px; text-align:center; }
+    .tool-stack { display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
+    .ribbon button, .ribbon select, .ribbon input[type="range"] { accent-color:#235dab; }
+    .ribbon button { border:1px solid #cbd5e1; border-radius:6px; padding:8px 12px; background:white; color:#263244; font:600 14px system-ui,sans-serif; cursor:pointer; }
+    .ribbon button:hover { border-color:#6b94c3; background:#f1f6fc; }
+    .ribbon button:disabled { opacity:.55; cursor:not-allowed; }
+    .ribbon select { min-height:36px; border:1px solid #cbd5e1; border-radius:6px; padding:5px 8px; background:white; color:#263244; font:14px system-ui,sans-serif; }
+    .notice { flex:1 1 100%; margin:0; padding:9px 12px; border:1px solid #d7e0eb; border-radius:8px; background:white; color:#566579; font-size:13px; }
+    #dictation-status, #insert-status { color:#566579; font-size:13px; }
+    #word-count { color:#566579; font-size:13px; white-space:nowrap; }
+    main { width:min(100% - 32px, 1000px); margin:20px auto 28px; }
+    #document { display:block; width:100%; min-height:68vh; resize:vertical; padding:42px 48px; border:1px solid #cbd5e1; border-radius:6px; box-shadow:0 4px 18px #1d35571a; background:white; color:#222c39; font:18px/1.65 Georgia,serif; outline:none; }
+    #document:focus { border-color:#4784ce; }
+    #document[data-theme="cool"] { background:#f4f8ff; }
+    #document[data-theme="warm"] { background:#fffaf1; }
+    #document[data-theme="dark"] { color:#f1f5f9; background:#1f2937; border-color:#475569; }
+    #exit-focus { display:none; position:fixed; z-index:5; top:12px; right:12px; border:1px solid #b8c7d9; border-radius:6px; padding:9px 14px; background:white; color:#263244; font:600 14px system-ui,sans-serif; cursor:pointer; box-shadow:0 2px 8px #1d355733; }
+    body.focus-mode header, body.focus-mode .ribbon-tabs, body.focus-mode .ribbon { display:none; }
+    body.focus-mode main { width:min(100% - 24px, 1100px); margin-top:12px; }
+    body.focus-mode #exit-focus { display:block; }
+    @media (max-width:600px) {
+      header { padding:10px 14px; gap:10px; }
+      header strong { font-size:19px; }
+      header span { font-size:15px; }
+      .ribbon-tabs { gap:6px; padding-left:8px; }
+      .ribbon-tab { min-width:92px; padding:8px 12px; font-size:15px; }
+      .ribbon { padding:10px; }
+      .tool-group { border-right:0; padding-right:0; }
+      #document { min-height:70vh; padding:24px 18px; font-size:16px; }
+    }
   </style>
 </head>
 <body>
-  <header><strong>RustWord</strong><span>Browser editor</span><span id="status">Connecting…</span></header>
-  <main>
-    <p class="notice">Minimal text editor. Editing here replaces the document body with plain text; rich formatting, tables, charts, and diagrams are edited in the desktop app.</p>
-    <textarea id="document" aria-label="Document text" placeholder="Waiting for the host document…" disabled></textarea>
-  </main>
+  <header><strong>RustWord</strong><span>Browser editor</span><span id="status">Connecting...</span></header>
+  <nav class="ribbon-tabs" role="tablist" aria-label="Document tools">
+    <button class="ribbon-tab" id="tab-home" type="button" role="tab" aria-selected="true" aria-controls="panel-home" data-tab="home">Home</button>
+    <button class="ribbon-tab" id="tab-insert" type="button" role="tab" aria-selected="false" aria-controls="panel-insert" data-tab="insert">Insert</button>
+    <button class="ribbon-tab" id="tab-design" type="button" role="tab" aria-selected="false" aria-controls="panel-design" data-tab="design">Design</button>
+    <button class="ribbon-tab" id="tab-layout" type="button" role="tab" aria-selected="false" aria-controls="panel-layout" data-tab="layout">Layout</button>
+    <button class="ribbon-tab" id="tab-view" type="button" role="tab" aria-selected="false" aria-controls="panel-view" data-tab="view">View</button>
+  </nav>
+  <section class="ribbon" aria-label="Selected tab tools">
+    <div class="ribbon-panel" id="panel-home" role="tabpanel" aria-labelledby="tab-home">
+      <p class="notice">Browser editing synchronizes plain text. Rich formatting, tables, charts, images, and diagrams are edited in the desktop app.</p>
+      <div class="tool-group">
+        <div class="tool-stack"><button id="dictate" type="button" disabled>Start dictation</button><span id="dictation-status"></span></div>
+      </div>
+      <div class="tool-group"><span id="word-count">0 words · 0 characters</span></div>
+    </div>
+    <div class="ribbon-panel" id="panel-insert" role="tabpanel" aria-labelledby="tab-insert" hidden>
+      <div class="tool-group">
+        <div class="tool-stack"><button id="insert-date" type="button" disabled>Insert date</button><button id="insert-divider" type="button" disabled>Insert separator</button></div>
+      </div>
+      <span id="insert-status">These insertions are plain text and sync to the shared document.</span>
+    </div>
+    <div class="ribbon-panel" id="panel-design" role="tabpanel" aria-labelledby="tab-design" hidden>
+      <div class="tool-group">
+        <div><span class="group-label">Editor page</span><div class="tool-stack"><button type="button" data-theme="paper" aria-pressed="true">Paper</button><button type="button" data-theme="cool" aria-pressed="false">Cool</button><button type="button" data-theme="warm" aria-pressed="false">Warm</button><button type="button" data-theme="dark" aria-pressed="false">Dark</button></div></div>
+      </div>
+      <span id="design-status">Themes change this browser view only.</span>
+    </div>
+    <div class="ribbon-panel" id="panel-layout" role="tabpanel" aria-labelledby="tab-layout" hidden>
+      <div class="tool-group">
+        <div><span class="group-label">Page width</span><div class="tool-stack"><button type="button" data-width="760">Narrow</button><button type="button" data-width="1000">Standard</button><button type="button" data-width="1200">Wide</button></div></div>
+      </div>
+      <span id="layout-status">Layout changes affect this browser view only.</span>
+    </div>
+    <div class="ribbon-panel" id="panel-view" role="tabpanel" aria-labelledby="tab-view" hidden>
+      <div class="tool-group"><label for="zoom">Zoom</label><input id="zoom" type="range" min="70" max="150" value="100"><output id="zoom-value" for="zoom">100%</output></div>
+      <div class="tool-group"><button id="focus-toggle" type="button">Focus mode</button></div>
+    </div>
+  </section>
+  <main><textarea id="document" aria-label="Document text" placeholder="Waiting for the host document..." disabled></textarea></main>
+  <button id="exit-focus" type="button">Exit focus mode</button>
   <script>
     const editor = document.querySelector("#document");
     const status = document.querySelector("#status");
-    const token = new URLSearchParams(location.search).get("token");
-    const socketUrl = `${location.protocol === "https:" ? "wss:" : "ws:"}//${location.host}/collab?token=${encodeURIComponent(token || "")}`;
+    const dictate = document.querySelector("#dictate");
+    const dictationStatus = document.querySelector("#dictation-status");
+    const wordCount = document.querySelector("#word-count");
+    const insertDate = document.querySelector("#insert-date");
+    const insertDivider = document.querySelector("#insert-divider");
+    const tabs = Array.from(document.querySelectorAll(".ribbon-tab"));
+    const panels = Array.from(document.querySelectorAll(".ribbon-panel"));
+    const socketUrl = `${location.protocol === "https:" ? "wss:" : "ws:"}//${location.host}/collab?token=${encodeURIComponent(new URLSearchParams(location.search).get("token") || "")}`;
     const socket = new WebSocket(socketUrl);
     let timer = 0;
-    socket.addEventListener("open", () => { status.textContent = "Connected"; editor.disabled = false; });
-    socket.addEventListener("close", () => { status.textContent = "Disconnected"; editor.disabled = true; });
+
+    function updateWordCount() {
+      const text = editor.value;
+      const words = text.trim() ? text.trim().split(/\s+/u).length : 0;
+      wordCount.textContent = `${words} words · ${text.length} characters`;
+    }
+
+    function insertPlainText(text) {
+      if (editor.disabled) return;
+      const start = editor.selectionStart, end = editor.selectionEnd;
+      editor.setRangeText(text, start, end, "end");
+      editor.dispatchEvent(new Event("input", { bubbles: true }));
+      editor.focus();
+    }
+
+    function selectTab(tab) {
+      const selected = tab.dataset.tab;
+      tabs.forEach(button => {
+        const active = button === tab;
+        button.setAttribute("aria-selected", String(active));
+        button.tabIndex = active ? 0 : -1;
+      });
+      panels.forEach(panel => { panel.hidden = panel.id !== `panel-${selected}`; });
+    }
+
+    tabs.forEach((tab, index) => {
+      tab.addEventListener("click", () => selectTab(tab));
+      tab.addEventListener("keydown", event => {
+        if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+        event.preventDefault();
+        const next = event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1 : (index + (event.key === "ArrowRight" ? 1 : tabs.length - 1)) % tabs.length;
+        selectTab(tabs[next]);
+        tabs[next].focus();
+      });
+    });
+    tabs.forEach((tab, index) => { tab.tabIndex = index === 0 ? 0 : -1; });
+
+    socket.addEventListener("open", () => {
+      status.textContent = "Connected";
+      editor.disabled = false;
+      dictate.disabled = false;
+      insertDate.disabled = false;
+      insertDivider.disabled = false;
+    });
+    socket.addEventListener("close", () => {
+      status.textContent = "Disconnected";
+      editor.disabled = true;
+      dictate.disabled = true;
+      insertDate.disabled = true;
+      insertDivider.disabled = true;
+    });
     socket.addEventListener("error", () => { status.textContent = "Connection failed"; });
     socket.addEventListener("message", event => {
       try {
@@ -40,15 +167,70 @@
           const start = editor.selectionStart, end = editor.selectionEnd;
           editor.value = message.text;
           editor.setSelectionRange(Math.min(start, editor.value.length), Math.min(end, editor.value.length));
+          updateWordCount();
         }
       } catch { status.textContent = "Received an invalid update"; }
     });
     editor.addEventListener("input", () => {
+      updateWordCount();
       clearTimeout(timer);
       timer = setTimeout(() => {
         if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: "edit", text: editor.value }));
       }, 180);
     });
+
+    insertDate.addEventListener("click", () => insertPlainText(new Intl.DateTimeFormat(undefined, { dateStyle: "long" }).format(new Date())));
+    insertDivider.addEventListener("click", () => insertPlainText("\n──────────\n"));
+
+    document.querySelectorAll("[data-theme]").forEach(button => button.addEventListener("click", () => {
+      editor.dataset.theme = button.dataset.theme === "paper" ? "" : button.dataset.theme;
+      document.querySelectorAll("[data-theme]").forEach(item => item.setAttribute("aria-pressed", String(item === button)));
+    }));
+    document.querySelectorAll("[data-width]").forEach(button => button.addEventListener("click", () => {
+      document.querySelector("main").style.width = `min(100% - 32px, ${button.dataset.width}px)`;
+    }));
+
+    const zoom = document.querySelector("#zoom");
+    const zoomValue = document.querySelector("#zoom-value");
+    zoom.addEventListener("input", () => {
+      editor.style.fontSize = `${18 * Number(zoom.value) / 100}px`;
+      zoomValue.value = `${zoom.value}%`;
+      zoomValue.textContent = `${zoom.value}%`;
+    });
+    function setFocusMode(enabled) {
+      document.body.classList.toggle("focus-mode", enabled);
+      document.querySelector("#focus-toggle").setAttribute("aria-pressed", String(enabled));
+    }
+    document.querySelector("#focus-toggle").addEventListener("click", () => setFocusMode(!document.body.classList.contains("focus-mode")));
+    document.querySelector("#exit-focus").addEventListener("click", () => setFocusMode(false));
+    document.addEventListener("keydown", event => { if (event.key === "Escape") setFocusMode(false); });
+
+    const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+    let recognition = null;
+    if (!SpeechRecognition) {
+      dictate.disabled = true;
+      dictate.title = "Speech recognition is not supported by this browser.";
+      dictationStatus.textContent = "Dictation needs a browser with speech recognition (for example, current Chrome or Edge).";
+    } else {
+      recognition = new SpeechRecognition();
+      recognition.continuous = true;
+      recognition.interimResults = false;
+      recognition.lang = navigator.language || "en-US";
+      recognition.onresult = event => {
+        const text = Array.from(event.results).slice(event.resultIndex).map(result => result[0].transcript).join("");
+        const start = editor.selectionStart, end = editor.selectionEnd;
+        editor.setRangeText(text, start, end, "end");
+        editor.dispatchEvent(new Event("input", { bubbles:true }));
+      };
+      recognition.onerror = event => { dictationStatus.textContent = `Dictation error: ${event.error}`; };
+      recognition.onend = () => { dictate.textContent = "Start dictation"; };
+      dictate.addEventListener("click", () => {
+        if (dictate.textContent === "Stop dictation") { recognition.stop(); dictationStatus.textContent = "Dictation stopped."; return; }
+        recognition.lang = navigator.language || "en-US";
+        try { recognition.start(); dictate.textContent = "Stop dictation"; dictationStatus.textContent = "Listening..."; editor.focus(); }
+        catch { dictationStatus.textContent = "Could not start dictation. Check microphone permission and try again."; }
+      });
+    }
   </script>
 </body>
 </html>
