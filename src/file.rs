@@ -1,14 +1,25 @@
 use crate::document::{
     Align, BreakBefore, ChangeMark, Document, FontFamily, InlineElement, ListStyle,
-    PageOrientation, PageSize, Paragraph, TextStyle,
+    PageOrientation, PageSize, Paragraph, PasswordVerifier, TextStyle,
 };
 use base64::Engine;
 use regex::Regex;
+use ring::aead::{self, Aad, LessSafeKey, Nonce, UnboundKey};
+use ring::pbkdf2;
+use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::io::Cursor;
+use std::num::NonZeroU32;
 use std::path::Path;
+
+const PROTECTED_MAGIC: &[u8] = b"RUSTWORD-PROTECTED\x01";
+const PASSWORD_ITERATIONS: u32 = 210_000;
+const PASSWORD_SALT_LEN: usize = 16;
+const PASSWORD_HASH_LEN: usize = 32;
+const FILE_NONCE_LEN: usize = 12;
+const PASSWORD_AAD: &[u8] = b"RustWord protected document v1";
 
 #[derive(Serialize, Deserialize)]
 struct NativeDocument {
@@ -49,6 +60,50 @@ pub fn load(path: &Path) -> Result<Document, String> {
     }
 }
 
+pub fn is_password_protected(path: &Path) -> bool {
+    let Ok(data) = fs::read(path) else {
+        return false;
+    };
+    data.starts_with(PROTECTED_MAGIC)
+}
+
+pub fn load_with_password(path: &Path, password: &str) -> Result<Document, String> {
+    let data = fs::read(path).map_err(io_error)?;
+    let header_len = PROTECTED_MAGIC.len() + PASSWORD_SALT_LEN + FILE_NONCE_LEN;
+    if data.len() < header_len || !data.starts_with(PROTECTED_MAGIC) {
+        return Err("This file is not a password-protected RustWord document.".into());
+    }
+    let mut at = PROTECTED_MAGIC.len();
+    let salt = &data[at..at + PASSWORD_SALT_LEN];
+    at += PASSWORD_SALT_LEN;
+    let nonce_bytes: [u8; FILE_NONCE_LEN] = data[at..at + FILE_NONCE_LEN]
+        .try_into()
+        .map_err(|_| "Invalid protected document header".to_owned())?;
+    at += FILE_NONCE_LEN;
+    let key = derive_password_key(password, salt);
+    let unbound = UnboundKey::new(&aead::AES_256_GCM, &key)
+        .map_err(|_| "Could not initialize document encryption.".to_owned())?;
+    let key = LessSafeKey::new(unbound);
+    let mut ciphertext = data[at..].to_vec();
+    let plaintext = key
+        .open_in_place(
+            Nonce::assume_unique_for_key(nonce_bytes),
+            Aad::from(PASSWORD_AAD),
+            &mut ciphertext,
+        )
+        .map_err(|_| {
+            "The password is incorrect or this protected document is damaged.".to_owned()
+        })?;
+    let native: NativeDocument = serde_json::from_slice(plaintext)
+        .map_err(|error| format!("This RustWord document is damaged or incompatible: {error}"))?;
+    if native.format != "rustword" {
+        return Err("This is not a RustWord document.".into());
+    }
+    let mut document = native.document;
+    document.sanitize();
+    Ok(document)
+}
+
 pub fn save(path: &Path, document: &Document) -> Result<(), String> {
     let extension = path
         .extension()
@@ -68,6 +123,92 @@ pub fn save(path: &Path, document: &Document) -> Result<(), String> {
         _ => return Err("Use .rwd, .rtf, .txt, or .html when saving.".to_string()),
     };
     fs::write(path, data).map_err(io_error)
+}
+
+pub fn save_with_password(path: &Path, document: &Document, password: &str) -> Result<(), String> {
+    if path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_none_or(|extension| !extension.eq_ignore_ascii_case("rwd"))
+    {
+        return Err("Password protection is available for native .rwd documents only.".into());
+    }
+    let native = NativeDocument {
+        format: "rustword".into(),
+        version: 1,
+        document: document.clone(),
+    };
+    let mut plaintext = serde_json::to_vec(&native).map_err(|error| error.to_string())?;
+    let random = SystemRandom::new();
+    let mut salt = [0u8; PASSWORD_SALT_LEN];
+    let mut nonce_bytes = [0u8; FILE_NONCE_LEN];
+    random
+        .fill(&mut salt)
+        .map_err(|_| "Could not generate encryption salt.".to_owned())?;
+    random
+        .fill(&mut nonce_bytes)
+        .map_err(|_| "Could not generate encryption nonce.".to_owned())?;
+    let key_bytes = derive_password_key(password, &salt);
+    let unbound = UnboundKey::new(&aead::AES_256_GCM, &key_bytes)
+        .map_err(|_| "Could not initialize document encryption.".to_owned())?;
+    LessSafeKey::new(unbound)
+        .seal_in_place_append_tag(
+            Nonce::assume_unique_for_key(nonce_bytes),
+            Aad::from(PASSWORD_AAD),
+            &mut plaintext,
+        )
+        .map_err(|_| "Could not encrypt this document.".to_owned())?;
+    let mut data = Vec::with_capacity(
+        PROTECTED_MAGIC.len() + salt.len() + nonce_bytes.len() + plaintext.len(),
+    );
+    data.extend_from_slice(PROTECTED_MAGIC);
+    data.extend_from_slice(&salt);
+    data.extend_from_slice(&nonce_bytes);
+    data.extend_from_slice(&plaintext);
+    fs::write(path, data).map_err(io_error)
+}
+
+pub fn create_password_verifier(password: &str) -> Result<PasswordVerifier, String> {
+    let random = SystemRandom::new();
+    let mut salt = vec![0u8; PASSWORD_SALT_LEN];
+    random
+        .fill(&mut salt)
+        .map_err(|_| "Could not generate password salt.".to_owned())?;
+    let mut hash = vec![0u8; PASSWORD_HASH_LEN];
+    pbkdf2::derive(
+        pbkdf2::PBKDF2_HMAC_SHA256,
+        NonZeroU32::new(PASSWORD_ITERATIONS).unwrap(),
+        &salt,
+        password.as_bytes(),
+        &mut hash,
+    );
+    Ok(PasswordVerifier { salt, hash })
+}
+
+pub fn verify_password(password: &str, verifier: &PasswordVerifier) -> bool {
+    if verifier.salt.len() != PASSWORD_SALT_LEN || verifier.hash.len() != PASSWORD_HASH_LEN {
+        return false;
+    }
+    pbkdf2::verify(
+        pbkdf2::PBKDF2_HMAC_SHA256,
+        NonZeroU32::new(PASSWORD_ITERATIONS).unwrap(),
+        &verifier.salt,
+        password.as_bytes(),
+        &verifier.hash,
+    )
+    .is_ok()
+}
+
+fn derive_password_key(password: &str, salt: &[u8]) -> [u8; PASSWORD_HASH_LEN] {
+    let mut key = [0u8; PASSWORD_HASH_LEN];
+    pbkdf2::derive(
+        pbkdf2::PBKDF2_HMAC_SHA256,
+        NonZeroU32::new(PASSWORD_ITERATIONS).unwrap(),
+        salt,
+        password.as_bytes(),
+        &mut key,
+    );
+    key
 }
 
 fn io_error(error: std::io::Error) -> String {
@@ -183,7 +324,9 @@ pub fn export_rtf(document: &Document) -> String {
             out.push_str("\\f0\\fs22");
         }
         for styled in &paragraph.chars {
-            if styled.change == Some(ChangeMark::Deleted) { continue; }
+            if styled.change == Some(ChangeMark::Deleted) {
+                continue;
+            }
             if let Some(element) = &styled.element {
                 if let InlineElement::Image {
                     pixel_width,
@@ -604,9 +747,7 @@ fn import_rtf_picture(document: &mut Document, state: &RtfState, group: &str) {
     let pixel_height = number(r"\\pich(\d+)");
     let goal_width = number(r"\\picwgoal(\d+)");
     let goal_height = number(r"\\pichgoal(\d+)");
-    let payload = group
-        .rsplit_once('}')
-        .map_or(group, |(_, after)| after);
+    let payload = group.rsplit_once('}').map_or(group, |(_, after)| after);
     let payload = Regex::new(r"\\[a-zA-Z]+-?\d* ?")
         .expect("valid regex")
         .replace_all(payload, "");
@@ -682,14 +823,13 @@ fn recover_list_styles(document: &mut Document) {
         let text: String = paragraph.chars.iter().map(|styled| styled.ch).collect();
         if let Some(rest) = text.strip_prefix("•\t") {
             paragraph.list = ListStyle::Bullet;
-            paragraph.chars.drain(..text.chars().count() - rest.chars().count());
+            paragraph
+                .chars
+                .drain(..text.chars().count() - rest.chars().count());
             continue;
         }
         if let Some(dot) = text.find(".\t") {
-            if dot > 0
-                && dot <= 4
-                && text[..dot].chars().all(|ch| ch.is_ascii_digit())
-            {
+            if dot > 0 && dot <= 4 && text[..dot].chars().all(|ch| ch.is_ascii_digit()) {
                 paragraph.list = ListStyle::Numbered;
                 paragraph.chars.drain(..dot + 2);
             }
@@ -797,7 +937,9 @@ pub fn export_html(document: &Document) -> String {
             paragraph_open = true;
         }
         for styled in &paragraph.chars {
-            if styled.change == Some(ChangeMark::Deleted) { continue; }
+            if styled.change == Some(ChangeMark::Deleted) {
+                continue;
+            }
             if let Some(element) = &styled.element {
                 if matches!(
                     element,
@@ -927,7 +1069,9 @@ fn export_plain_text(document: &Document) -> String {
             output.push('\t');
         }
         for styled in &paragraph.chars {
-            if styled.change == Some(ChangeMark::Deleted) { continue; }
+            if styled.change == Some(ChangeMark::Deleted) {
+                continue;
+            }
             if let Some(element) = &styled.element {
                 output.push_str(&element.plain_text());
             } else {
@@ -1145,8 +1289,7 @@ mod tests {
 
     #[test]
     fn rtf_round_trip_preserves_bullet_and_numbered_lists() {
-        let mut document =
-            Document::from_text("first\nsecond\nplain\nthird", TextStyle::default());
+        let mut document = Document::from_text("first\nsecond\nplain\nthird", TextStyle::default());
         document.paragraphs[0].list = ListStyle::Bullet;
         document.paragraphs[1].list = ListStyle::Numbered;
         document.paragraphs[3].list = ListStyle::Numbered;
@@ -1273,6 +1416,27 @@ mod tests {
         );
 
         assert!(export_html(&document).contains("src=\"data:image/png;base64,"));
+    }
+
+    #[test]
+    fn password_protected_documents_round_trip_and_reject_wrong_passwords() {
+        let mut document = Document::from_text("Private draft", TextStyle::default());
+        document.properties.author = "A. Writer".to_owned();
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "rustword-protected-{}-{unique}.rwd",
+            std::process::id()
+        ));
+
+        save_with_password(&path, &document, "long test password").unwrap();
+        assert!(is_password_protected(&path));
+        assert!(load_with_password(&path, "incorrect password").is_err());
+        assert_eq!(load_with_password(&path, "long test password").unwrap(), document);
+
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

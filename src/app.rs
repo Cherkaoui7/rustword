@@ -1,9 +1,9 @@
 use crate::document::{
-    AcademicNote, Align, BreakBefore, ChangeMark, ChartKind, CitationSource, DiagramLayout, Document,
-    DocumentVersion, FontFamily, IconKind, IndexEntry,
-    InlineElement, ListStyle, MergedCell, PageLayout, PageOrientation, PageSize, ReviewComment, ShapeKind,
-    TableCellAlignment, TableCellFormat, TableCellVerticalAlignment,
-    TableStyle, TextStyle, ordered,
+    AcademicNote, Align, BreakBefore, ChangeMark, ChartKind, CitationSource, DiagramLayout,
+    Document, DocumentProperties, DocumentVersion, FontFamily, IconKind, IndexEntry, InlineElement,
+    ListStyle, MergedCell, PageLayout, PageOrientation, PageSize, ReviewComment, ShapeKind,
+    TableCellAlignment, TableCellFormat, TableCellVerticalAlignment, TableStyle, TextStyle,
+    ordered,
 };
 use crate::editor::{self, EditorAction};
 use crate::file;
@@ -34,6 +34,7 @@ enum Tab {
     Review,
     References,
     Collaboration,
+    Security,
 }
 
 #[derive(Clone, Copy)]
@@ -118,6 +119,14 @@ enum ReferenceDialog {
     TableCaption,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SecurityDialog {
+    ProtectFile,
+    UnlockFile,
+    SetEditPassword,
+    UnlockEditing,
+}
+
 #[derive(Clone, Copy)]
 enum TableOperation {
     InsertRow(usize),
@@ -141,11 +150,18 @@ fn chars_match_ignore_case(left: char, right: char) -> bool {
 
 fn caption_count(document: &Document, label: &str) -> usize {
     let prefix = format!("{label} ");
-    document.plain_text().lines().filter(|line| {
-        line.trim_start().strip_prefix(&prefix)
-            .and_then(|rest| rest.split_once(':'))
-            .is_some_and(|(number, _)| !number.is_empty() && number.chars().all(|ch| ch.is_ascii_digit()))
-    }).count()
+    document
+        .plain_text()
+        .lines()
+        .filter(|line| {
+            line.trim_start()
+                .strip_prefix(&prefix)
+                .and_then(|rest| rest.split_once(':'))
+                .is_some_and(|(number, _)| {
+                    !number.is_empty() && number.chars().all(|ch| ch.is_ascii_digit())
+                })
+        })
+        .count()
 }
 
 struct Notice {
@@ -164,7 +180,11 @@ fn parse_table_draft(draft: &str) -> Result<InlineElement, String> {
                 .collect()
         })
         .collect();
-    if cells.is_empty() || cells.iter().all(|row| row.iter().all(|cell| cell.trim().is_empty())) {
+    if cells.is_empty()
+        || cells
+            .iter()
+            .all(|row| row.iter().all(|cell| cell.trim().is_empty()))
+    {
         return Err("Enter at least one table row.".to_string());
     }
     if cells.len() > 50 {
@@ -257,18 +277,32 @@ fn parse_smartart_draft(title: &str, items: &str) -> Result<InlineElement, Strin
 
 fn chart_default_color(index: usize) -> [u8; 3] {
     const PALETTE: [[u8; 3]; 8] = [
-        [35, 93, 171], [231, 174, 41], [55, 145, 111], [164, 91, 160],
-        [218, 99, 73], [75, 151, 190], [126, 136, 63], [102, 102, 102],
+        [35, 93, 171],
+        [231, 174, 41],
+        [55, 145, 111],
+        [164, 91, 160],
+        [218, 99, 73],
+        [75, 151, 190],
+        [126, 136, 63],
+        [102, 102, 102],
     ];
     PALETTE[index % PALETTE.len()]
 }
 
-fn compare_line_alignment(current: &[&str], compared: &[&str]) -> Vec<(Option<usize>, Option<usize>)> {
+fn compare_line_alignment(
+    current: &[&str],
+    compared: &[&str],
+) -> Vec<(Option<usize>, Option<usize>)> {
     let rows = current.len() + 1;
     let cols = compared.len() + 1;
     if rows.saturating_mul(cols) > 1_000_000 {
         return (0..current.len().max(compared.len()))
-            .map(|index| ( (index < current.len()).then_some(index), (index < compared.len()).then_some(index) ))
+            .map(|index| {
+                (
+                    (index < current.len()).then_some(index),
+                    (index < compared.len()).then_some(index),
+                )
+            })
             .collect();
     }
     let mut lcs = vec![0u32; rows * cols];
@@ -288,7 +322,9 @@ fn compare_line_alignment(current: &[&str], compared: &[&str]) -> Vec<(Option<us
             aligned.push((Some(i), Some(j)));
             i += 1;
             j += 1;
-        } else if i < current.len() && (j == compared.len() || lcs[(i + 1) * cols + j] >= lcs[i * cols + j + 1]) {
+        } else if i < current.len()
+            && (j == compared.len() || lcs[(i + 1) * cols + j] >= lcs[i * cols + j + 1])
+        {
             aligned.push((Some(i), None));
             i += 1;
         } else {
@@ -370,8 +406,21 @@ pub struct RustWordApp {
     collaboration: Option<crate::collaboration::Session>,
     collaboration_port: u16,
     collaboration_address: String,
+    collaboration_public_address: String,
     collaboration_last_sent: Option<Document>,
     show_version_history: bool,
+    security_dialog: Option<SecurityDialog>,
+    security_password: String,
+    security_password_confirm: String,
+    security_open_read_only: bool,
+    protected_password: Option<String>,
+    editing_unlocked: bool,
+    remove_edit_restriction_after_unlock: bool,
+    show_properties: bool,
+    property_title: String,
+    property_author: String,
+    property_subject: String,
+    property_keywords: String,
     texture_cache: HashMap<u64, (egui::TextureHandle, Arc<Vec<u8>>)>,
 }
 
@@ -484,8 +533,21 @@ impl RustWordApp {
             collaboration: None,
             collaboration_port: 47831,
             collaboration_address: String::new(),
+            collaboration_public_address: String::new(),
             collaboration_last_sent: None,
             show_version_history: false,
+            security_dialog: None,
+            security_password: String::new(),
+            security_password_confirm: String::new(),
+            security_open_read_only: false,
+            protected_password: None,
+            editing_unlocked: true,
+            remove_edit_restriction_after_unlock: false,
+            show_properties: false,
+            property_title: String::new(),
+            property_author: String::new(),
+            property_subject: String::new(),
+            property_keywords: String::new(),
             texture_cache: HashMap::new(),
         }
     }
@@ -525,6 +587,9 @@ impl RustWordApp {
     }
 
     fn undo(&mut self) {
+        if self.is_edit_locked() {
+            return;
+        }
         if let Some(entry) = self.undo.pop() {
             self.redo.push(self.snapshot());
             self.restore(entry);
@@ -533,6 +598,9 @@ impl RustWordApp {
     }
 
     fn redo(&mut self) {
+        if self.is_edit_locked() {
+            return;
+        }
         if let Some(entry) = self.redo.pop() {
             self.undo.push(self.snapshot());
             self.restore(entry);
@@ -566,47 +634,94 @@ impl RustWordApp {
 
     fn active_table_cell(&self) -> Option<(usize, usize, usize)> {
         let position = self.selected_block?;
-        let Some(InlineElement::Table { cells, .. }) = self.document.inline_element_at(position) else { return None };
+        let Some(InlineElement::Table { cells, .. }) = self.document.inline_element_at(position)
+        else {
+            return None;
+        };
         let (row, column) = self.selected_table_cell?;
         (row < cells.len() && column < cells[row].len()).then_some((position, row, column))
     }
 
     fn active_cell_format(&self) -> Option<TableCellFormat> {
         let (position, row, column) = self.active_table_cell()?;
-        let InlineElement::Table { cell_formats, .. } = self.document.inline_element_at(position)? else { return None };
-        Some(cell_formats.get(row).and_then(|row| row.get(column)).cloned().unwrap_or_default())
+        let InlineElement::Table { cell_formats, .. } =
+            self.document.inline_element_at(position)?
+        else {
+            return None;
+        };
+        Some(
+            cell_formats
+                .get(row)
+                .and_then(|row| row.get(column))
+                .cloned()
+                .unwrap_or_default(),
+        )
     }
 
     fn current_cell_format(&self) -> TableCellFormat {
-        self.active_cell_format().unwrap_or_else(|| self.table_cell_default.clone())
+        self.active_cell_format()
+            .unwrap_or_else(|| self.table_cell_default.clone())
     }
 
     fn update_selected_cell_format(&mut self, update: impl FnOnce(&mut TableCellFormat)) -> bool {
-        let Some((position, row, column)) = self.active_table_cell() else { return false };
-        let Some(mut element) = self.document.inline_element_at(position).cloned() else { return false };
-        let InlineElement::Table { cells, cell_formats, .. } = &mut element else { return false };
-        if row >= cells.len() || column >= cells[row].len() { return false; }
-        if cell_formats.len() < cells.len() { cell_formats.resize_with(cells.len(), Vec::new); }
+        let Some((position, row, column)) = self.active_table_cell() else {
+            return false;
+        };
+        let Some(mut element) = self.document.inline_element_at(position).cloned() else {
+            return false;
+        };
+        let InlineElement::Table {
+            cells,
+            cell_formats,
+            ..
+        } = &mut element
+        else {
+            return false;
+        };
+        if row >= cells.len() || column >= cells[row].len() {
+            return false;
+        }
+        if cell_formats.len() < cells.len() {
+            cell_formats.resize_with(cells.len(), Vec::new);
+        }
         for (index, formats) in cell_formats.iter_mut().enumerate().take(cells.len()) {
-            if formats.len() < cells[index].len() { formats.resize_with(cells[index].len(), TableCellFormat::default); }
+            if formats.len() < cells[index].len() {
+                formats.resize_with(cells[index].len(), TableCellFormat::default);
+            }
         }
         let before = cell_formats[row][column].clone();
         update(&mut cell_formats[row][column]);
-        if before == cell_formats[row][column] { return true; }
+        if before == cell_formats[row][column] {
+            return true;
+        }
         self.record_history();
         self.document.replace_inline_element(position, element);
         self.refresh_dirty();
         true
     }
 
-    fn toggle_table_cell_prefix(&mut self, position: usize, row: usize, column: usize, numbered: bool) {
-        let Some(mut element) = self.document.inline_element_at(position).cloned() else { return };
-        let InlineElement::Table { cells, .. } = &mut element else { return };
-        let Some(value) = cells.get_mut(row).and_then(|row| row.get_mut(column)) else { return };
+    fn toggle_table_cell_prefix(
+        &mut self,
+        position: usize,
+        row: usize,
+        column: usize,
+        numbered: bool,
+    ) {
+        let Some(mut element) = self.document.inline_element_at(position).cloned() else {
+            return;
+        };
+        let InlineElement::Table { cells, .. } = &mut element else {
+            return;
+        };
+        let Some(value) = cells.get_mut(row).and_then(|row| row.get_mut(column)) else {
+            return;
+        };
         let chosen = if numbered { "1. " } else { "• " };
         let disable = value.starts_with(chosen);
         for prefix in ["• ", "1. "] {
-            if value.starts_with(prefix) { value.drain(..prefix.len()); }
+            if value.starts_with(prefix) {
+                value.drain(..prefix.len());
+            }
         }
         if !disable {
             value.insert_str(0, chosen);
@@ -617,11 +732,21 @@ impl RustWordApp {
     }
 
     fn replace_selected_table_cell_text(&mut self, value: String) -> bool {
-        let Some((position, row, column)) = self.active_table_cell() else { return false };
-        let Some(mut element) = self.document.inline_element_at(position).cloned() else { return false };
-        let InlineElement::Table { cells, .. } = &mut element else { return false };
-        let Some(cell) = cells.get_mut(row).and_then(|row| row.get_mut(column)) else { return false };
-        if *cell == value { return true; }
+        let Some((position, row, column)) = self.active_table_cell() else {
+            return false;
+        };
+        let Some(mut element) = self.document.inline_element_at(position).cloned() else {
+            return false;
+        };
+        let InlineElement::Table { cells, .. } = &mut element else {
+            return false;
+        };
+        let Some(cell) = cells.get_mut(row).and_then(|row| row.get_mut(column)) else {
+            return false;
+        };
+        if *cell == value {
+            return true;
+        }
         *cell = value;
         self.record_history();
         self.document.replace_inline_element(position, element);
@@ -629,12 +754,23 @@ impl RustWordApp {
         true
     }
 
-    fn move_table_cell_cursor(&mut self, direction: editor::CursorMove, ctx: &egui::Context) -> bool {
-        let Some((position, row, column)) = self.active_table_cell() else { return false };
-        let Some(InlineElement::Table { cells, .. }) = self.document.inline_element_at(position) else { return false };
+    fn move_table_cell_cursor(
+        &mut self,
+        direction: editor::CursorMove,
+        ctx: &egui::Context,
+    ) -> bool {
+        let Some((position, row, column)) = self.active_table_cell() else {
+            return false;
+        };
+        let Some(InlineElement::Table { cells, .. }) = self.document.inline_element_at(position)
+        else {
+            return false;
+        };
         let rows = cells.len();
         let columns = cells.iter().map(Vec::len).max().unwrap_or(0);
-        if rows == 0 || columns == 0 { return false; }
+        if rows == 0 || columns == 0 {
+            return false;
+        }
         let (row, column) = match direction {
             editor::CursorMove::Up => (row.saturating_sub(1), column),
             editor::CursorMove::Down => ((row + 1).min(rows - 1), column),
@@ -646,7 +782,14 @@ impl RustWordApp {
             editor::CursorMove::Right => (row, column),
         };
         self.selected_table_cell = Some((row, column));
-        ctx.memory_mut(|memory| memory.request_focus(egui::Id::new(("document-table-cell", position, row, column))));
+        ctx.memory_mut(|memory| {
+            memory.request_focus(egui::Id::new((
+                "document-table-cell",
+                position,
+                row,
+                column,
+            )))
+        });
         true
     }
 
@@ -695,7 +838,8 @@ impl RustWordApp {
         if self.has_selection() {
             let (start, end) = self.selection();
             self.record_history();
-            self.document.apply_style(start, end, |style| *style = defaults);
+            self.document
+                .apply_style(start, end, |style| *style = defaults);
             self.refresh_dirty();
         }
         self.typing_style = defaults;
@@ -756,7 +900,10 @@ impl RustWordApp {
         }
         let inserted_start = caret;
         caret = self.document.insert_text(caret, &text, style);
-        if self.document.track_changes { self.document.mark_change(inserted_start, caret, ChangeMark::Inserted); }
+        if self.document.track_changes {
+            self.document
+                .mark_change(inserted_start, caret, ChangeMark::Inserted);
+        }
         self.caret = caret;
         self.anchor = None;
         self.selected_block = None;
@@ -884,7 +1031,9 @@ impl RustWordApp {
     }
 
     fn edit_selected_element(&mut self) {
-        let Some(start) = self.selected_block else { return };
+        let Some(start) = self.selected_block else {
+            return;
+        };
         let Some(element) = self.document.inline_element_at(start).cloned() else {
             return;
         };
@@ -906,12 +1055,21 @@ impl RustWordApp {
         self.editing_block = Some(start);
         self.edit_element_original = Some(element.clone());
         match element {
-            InlineElement::Table { cells, style, cell_width_pt, row_height_pt, border_width_pt, border_color, .. } => {
+            InlineElement::Table {
+                cells,
+                style,
+                cell_width_pt,
+                row_height_pt,
+                border_width_pt,
+                border_color,
+                ..
+            } => {
                 self.table_style = style;
                 self.table_cell_width_pt = cell_width_pt.clamp(30.0, 600.0);
                 self.table_row_height_pt = row_height_pt.clamp(16.0, 180.0);
                 self.table_border_width_pt = border_width_pt.clamp(0.0, 6.0);
-                self.table_border_color = Color32::from_rgb(border_color[0], border_color[1], border_color[2]);
+                self.table_border_color =
+                    Color32::from_rgb(border_color[0], border_color[1], border_color[2]);
                 self.insert_draft = cells
                     .iter()
                     .map(|row| row.join("\t"))
@@ -935,7 +1093,11 @@ impl RustWordApp {
                     .collect::<Vec<_>>()
                     .join("\n");
             }
-            InlineElement::SmartArt { title, items, layout } => {
+            InlineElement::SmartArt {
+                title,
+                items,
+                layout,
+            } => {
                 self.diagram_layout = layout;
                 self.insert_draft = title;
                 self.insert_aux_draft = items.join("\n");
@@ -971,7 +1133,10 @@ impl RustWordApp {
         let mut default_cell_format_update = None;
         let mut preview = (self.table_picker_size[0], self.table_picker_size[1]);
         let selected_table = self.selected_block.filter(|position| {
-            matches!(self.document.inline_element_at(*position), Some(InlineElement::Table { .. }))
+            matches!(
+                self.document.inline_element_at(*position),
+                Some(InlineElement::Table { .. })
+            )
         });
         let selected_cell = self.selected_table_cell;
         let cell_anchor = self.table_cell_anchor;
@@ -997,233 +1162,461 @@ impl RustWordApp {
             &response,
             egui::popup::PopupCloseBehavior::CloseOnClickOutside,
             |ui| {
-            let screen = ui.ctx().screen_rect();
-            let popup_width = (screen.width() - 28.0).clamp(220.0, 460.0);
-            ui.set_min_width(popup_width);
-            ui.set_max_width(popup_width);
-            let max_height = (screen.height() - 70.0).clamp(120.0, 680.0);
-            egui::ScrollArea::vertical().max_height(max_height).show(ui, |ui| {
-            ui.set_min_width((popup_width - 20.0).max(180.0));
-            ui.label(RichText::new(if selected_table.is_some() { "Table design and layout" } else { "Insert table" }).strong());
-            if selected_table.is_none() {
-            ui.label("Choose a size:");
-            ui.spacing_mut().item_spacing = Vec2::new(2.0, 2.0);
-            let picker_rows = ((ui.ctx().screen_rect().height() - 340.0) / 26.0).floor().clamp(3.0, 8.0) as usize;
-            egui::Grid::new(("table-size-picker", id)).show(ui, |ui| {
-                for row in 1..=picker_rows {
-                    for column in 1..=8 {
-                        let response = ui.add_sized(
-                            Vec2::splat(16.0),
-                            Button::new("")
-                                .fill(if row <= preview.0 && column <= preview.1 {
-                                    Color32::from_rgb(190, 215, 245)
-                                } else {
-                                    Color32::WHITE
-                                })
-                                .stroke(Stroke::new(1.0_f32, RIBBON_BORDER)),
+                let screen = ui.ctx().screen_rect();
+                let popup_width = (screen.width() - 28.0).clamp(220.0, 460.0);
+                ui.set_min_width(popup_width);
+                ui.set_max_width(popup_width);
+                let max_height = (screen.height() - 70.0).clamp(120.0, 680.0);
+                egui::ScrollArea::vertical()
+                    .max_height(max_height)
+                    .show(ui, |ui| {
+                        ui.set_min_width((popup_width - 20.0).max(180.0));
+                        ui.label(
+                            RichText::new(if selected_table.is_some() {
+                                "Table design and layout"
+                            } else {
+                                "Insert table"
+                            })
+                            .strong(),
                         );
-                        if response.hovered() {
-                            preview = (row, column);
+                        if selected_table.is_none() {
+                            ui.label("Choose a size:");
+                            ui.spacing_mut().item_spacing = Vec2::new(2.0, 2.0);
+                            let picker_rows = ((ui.ctx().screen_rect().height() - 340.0) / 26.0)
+                                .floor()
+                                .clamp(3.0, 8.0)
+                                as usize;
+                            egui::Grid::new(("table-size-picker", id)).show(ui, |ui| {
+                                for row in 1..=picker_rows {
+                                    for column in 1..=8 {
+                                        let response = ui.add_sized(
+                                            Vec2::splat(16.0),
+                                            Button::new("")
+                                                .fill(if row <= preview.0 && column <= preview.1 {
+                                                    Color32::from_rgb(190, 215, 245)
+                                                } else {
+                                                    Color32::WHITE
+                                                })
+                                                .stroke(Stroke::new(1.0_f32, RIBBON_BORDER)),
+                                        );
+                                        if response.hovered() {
+                                            preview = (row, column);
+                                        }
+                                        if response.clicked() {
+                                            insert_size = Some((row, column));
+                                        }
+                                    }
+                                    ui.end_row();
+                                }
+                            });
+                            ui.label(format!("{} × {}", preview.1, preview.0));
+                            ui.separator();
+                            if ui.button("Insert Table…").clicked() {
+                                open_custom = true;
+                            }
+                            if ui.button("Custom table…").clicked() {
+                                open_builder = true;
+                            }
+                            ui.separator();
                         }
-                        if response.clicked() {
-                            insert_size = Some((row, column));
-                        }
-                    }
-                    ui.end_row();
-                }
-            });
-            ui.label(format!("{} × {}", preview.1, preview.0));
-            ui.separator();
-            if ui.button("Insert Table…").clicked() {
-                open_custom = true;
-            }
-            if ui.button("Custom table…").clicked() {
-                open_builder = true;
-            }
-            ui.separator();
-            }
-            ui.label(RichText::new("Table styles").strong());
-            ui.horizontal_wrapped(|ui| {
-                for (style, label) in [
-                    (TableStyle::Grid, "Grid"),
-                    (TableStyle::Banded, "Banded rows"),
-                    (TableStyle::Plain, "Plain"),
-                    (TableStyle::Accent, "Accent header"),
-                ] {
-                    if ui.selectable_label(self.table_style == style, label).clicked() {
-                        picked_style = Some(style);
-                    }
-                }
-            });
-            if selected_table.is_some() {
-                ui.separator();
-                if let Some(position) = selected_table {
-                    if let Some(InlineElement::Table {
-                        cells, header_row, total_row, first_column, last_column,
-                        banded_rows, banded_columns, border_width_pt, border_color, cell_formats, ..
-                    }) = self.document.inline_element_at(position) {
-                        let rows = cells.len();
-                        let columns = cells.iter().map(Vec::len).max().unwrap_or(0);
-                        ui.label(RichText::new(format!("Table · {rows} rows × {columns} columns")).strong());
-                        let (mut header, mut total, mut first, mut last, mut band_rows, mut band_columns) =
-                            (*header_row, *total_row, *first_column, *last_column, *banded_rows, *banded_columns);
-                        let mut flags_changed = false;
-                        ui.horizontal(|ui| {
-                            flags_changed |= ui.checkbox(&mut header, "Header row").changed();
-                            flags_changed |= ui.checkbox(&mut first, "First column").changed();
-                        });
-                        ui.horizontal(|ui| {
-                            flags_changed |= ui.checkbox(&mut total, "Total row").changed();
-                            flags_changed |= ui.checkbox(&mut last, "Last column").changed();
-                        });
-                        ui.horizontal(|ui| {
-                            flags_changed |= ui.checkbox(&mut band_rows, "Banded rows").changed();
-                            flags_changed |= ui.checkbox(&mut band_columns, "Banded columns").changed();
-                        });
-                        if flags_changed {
-                            table_flags_update = Some((header, total, first, last, band_rows, band_columns));
-                        }
+                        ui.label(RichText::new("Table styles").strong());
                         ui.horizontal_wrapped(|ui| {
-                            let row = selected_cell.map_or(0, |cell| cell.0);
-                            if ui.button("Insert above").clicked() { table_operation = Some(TableOperation::InsertRow(row)); }
-                            if ui.button("Insert below").clicked() { table_operation = Some(TableOperation::InsertRow(row + 1)); }
-                            if ui.button("Delete row").clicked() { table_operation = Some(TableOperation::DeleteRow(row)); }
-                        });
-                        ui.horizontal_wrapped(|ui| {
-                            let column = selected_cell.map_or(0, |cell| cell.1);
-                            if ui.button("Insert left").clicked() { table_operation = Some(TableOperation::InsertColumn(column)); }
-                            if ui.button("Insert right").clicked() { table_operation = Some(TableOperation::InsertColumn(column + 1)); }
-                            if ui.button("Delete column").clicked() { table_operation = Some(TableOperation::DeleteColumn(column)); }
-                        });
-                        ui.horizontal_wrapped(|ui| {
-                            if ui.button("Merge cells").clicked() {
-                                if let (Some((start_row, start_col)), Some((end_row, end_col))) = (cell_anchor, selected_cell) {
-                                    table_operation = Some(TableOperation::Merge(start_row, end_row, start_col, end_col));
+                            for (style, label) in [
+                                (TableStyle::Grid, "Grid"),
+                                (TableStyle::Banded, "Banded rows"),
+                                (TableStyle::Plain, "Plain"),
+                                (TableStyle::Accent, "Accent header"),
+                            ] {
+                                if ui
+                                    .selectable_label(self.table_style == style, label)
+                                    .clicked()
+                                {
+                                    picked_style = Some(style);
                                 }
                             }
-                            if ui.button("Split cell").clicked() {
-                                if let Some((row, column)) = selected_cell { table_operation = Some(TableOperation::Split(row, column)); }
-                            }
-                            if ui.button("Clear cell").clicked() {
-                                if let Some((row, column)) = selected_cell { table_operation = Some(TableOperation::ClearCell(row, column)); }
-                            }
-                            if ui.button("Delete table").clicked() { table_operation = Some(TableOperation::DeleteTable); }
                         });
-                        let mut width = *border_width_pt;
-                        let mut color = Color32::from_rgb(border_color[0], border_color[1], border_color[2]);
-                        let mut changed = false;
-                        ui.horizontal(|ui| {
-                            ui.label("Border width");
-                            changed |= ui.add(Slider::new(&mut width, 0.0..=6.0).suffix(" pt")).changed();
-                        });
-                        ui.horizontal(|ui| {
-                            if ui.button("All borders").clicked() {
-                                width = 1.0;
-                                changed = true;
-                            }
-                            if ui.button("No borders").clicked() {
-                                width = 0.0;
-                                changed = true;
-                            }
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label("Border color");
-                            changed |= ui.color_edit_button_srgba(&mut color).changed();
-                        });
-                        if changed { border_update = Some((width, [color.r(), color.g(), color.b()])); }
-                        if let Some((row, column)) = selected_cell.filter(|(row, column)| *row < cells.len() && *column < columns) {
+                        if selected_table.is_some() {
                             ui.separator();
-                            ui.label(RichText::new(format!("Cell {} × {}", row + 1, column + 1)).strong());
-                            let mut format = cell_formats.get(row).and_then(|row| row.get(column)).cloned().unwrap_or_default();
-                            let mut cell_changed = false;
+                            if let Some(position) = selected_table {
+                                if let Some(InlineElement::Table {
+                                    cells,
+                                    header_row,
+                                    total_row,
+                                    first_column,
+                                    last_column,
+                                    banded_rows,
+                                    banded_columns,
+                                    border_width_pt,
+                                    border_color,
+                                    cell_formats,
+                                    ..
+                                }) = self.document.inline_element_at(position)
+                                {
+                                    let rows = cells.len();
+                                    let columns = cells.iter().map(Vec::len).max().unwrap_or(0);
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Table · {rows} rows × {columns} columns"
+                                        ))
+                                        .strong(),
+                                    );
+                                    let (
+                                        mut header,
+                                        mut total,
+                                        mut first,
+                                        mut last,
+                                        mut band_rows,
+                                        mut band_columns,
+                                    ) = (
+                                        *header_row,
+                                        *total_row,
+                                        *first_column,
+                                        *last_column,
+                                        *banded_rows,
+                                        *banded_columns,
+                                    );
+                                    let mut flags_changed = false;
+                                    ui.horizontal(|ui| {
+                                        flags_changed |=
+                                            ui.checkbox(&mut header, "Header row").changed();
+                                        flags_changed |=
+                                            ui.checkbox(&mut first, "First column").changed();
+                                    });
+                                    ui.horizontal(|ui| {
+                                        flags_changed |=
+                                            ui.checkbox(&mut total, "Total row").changed();
+                                        flags_changed |=
+                                            ui.checkbox(&mut last, "Last column").changed();
+                                    });
+                                    ui.horizontal(|ui| {
+                                        flags_changed |=
+                                            ui.checkbox(&mut band_rows, "Banded rows").changed();
+                                        flags_changed |= ui
+                                            .checkbox(&mut band_columns, "Banded columns")
+                                            .changed();
+                                    });
+                                    if flags_changed {
+                                        table_flags_update = Some((
+                                            header,
+                                            total,
+                                            first,
+                                            last,
+                                            band_rows,
+                                            band_columns,
+                                        ));
+                                    }
+                                    ui.horizontal_wrapped(|ui| {
+                                        let row = selected_cell.map_or(0, |cell| cell.0);
+                                        if ui.button("Insert above").clicked() {
+                                            table_operation = Some(TableOperation::InsertRow(row));
+                                        }
+                                        if ui.button("Insert below").clicked() {
+                                            table_operation =
+                                                Some(TableOperation::InsertRow(row + 1));
+                                        }
+                                        if ui.button("Delete row").clicked() {
+                                            table_operation = Some(TableOperation::DeleteRow(row));
+                                        }
+                                    });
+                                    ui.horizontal_wrapped(|ui| {
+                                        let column = selected_cell.map_or(0, |cell| cell.1);
+                                        if ui.button("Insert left").clicked() {
+                                            table_operation =
+                                                Some(TableOperation::InsertColumn(column));
+                                        }
+                                        if ui.button("Insert right").clicked() {
+                                            table_operation =
+                                                Some(TableOperation::InsertColumn(column + 1));
+                                        }
+                                        if ui.button("Delete column").clicked() {
+                                            table_operation =
+                                                Some(TableOperation::DeleteColumn(column));
+                                        }
+                                    });
+                                    ui.horizontal_wrapped(|ui| {
+                                        if ui.button("Merge cells").clicked() {
+                                            if let (
+                                                Some((start_row, start_col)),
+                                                Some((end_row, end_col)),
+                                            ) = (cell_anchor, selected_cell)
+                                            {
+                                                table_operation = Some(TableOperation::Merge(
+                                                    start_row, end_row, start_col, end_col,
+                                                ));
+                                            }
+                                        }
+                                        if ui.button("Split cell").clicked() {
+                                            if let Some((row, column)) = selected_cell {
+                                                table_operation =
+                                                    Some(TableOperation::Split(row, column));
+                                            }
+                                        }
+                                        if ui.button("Clear cell").clicked() {
+                                            if let Some((row, column)) = selected_cell {
+                                                table_operation =
+                                                    Some(TableOperation::ClearCell(row, column));
+                                            }
+                                        }
+                                        if ui.button("Delete table").clicked() {
+                                            table_operation = Some(TableOperation::DeleteTable);
+                                        }
+                                    });
+                                    let mut width = *border_width_pt;
+                                    let mut color = Color32::from_rgb(
+                                        border_color[0],
+                                        border_color[1],
+                                        border_color[2],
+                                    );
+                                    let mut changed = false;
+                                    ui.horizontal(|ui| {
+                                        ui.label("Border width");
+                                        changed |= ui
+                                            .add(Slider::new(&mut width, 0.0..=6.0).suffix(" pt"))
+                                            .changed();
+                                    });
+                                    ui.horizontal(|ui| {
+                                        if ui.button("All borders").clicked() {
+                                            width = 1.0;
+                                            changed = true;
+                                        }
+                                        if ui.button("No borders").clicked() {
+                                            width = 0.0;
+                                            changed = true;
+                                        }
+                                    });
+                                    ui.horizontal(|ui| {
+                                        ui.label("Border color");
+                                        changed |= ui.color_edit_button_srgba(&mut color).changed();
+                                    });
+                                    if changed {
+                                        border_update =
+                                            Some((width, [color.r(), color.g(), color.b()]));
+                                    }
+                                    if let Some((row, column)) =
+                                        selected_cell.filter(|(row, column)| {
+                                            *row < cells.len() && *column < columns
+                                        })
+                                    {
+                                        ui.separator();
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Cell {} × {}",
+                                                row + 1,
+                                                column + 1
+                                            ))
+                                            .strong(),
+                                        );
+                                        let mut format = cell_formats
+                                            .get(row)
+                                            .and_then(|row| row.get(column))
+                                            .cloned()
+                                            .unwrap_or_default();
+                                        let mut cell_changed = false;
+                                        ui.horizontal(|ui| {
+                                            ui.label("Align");
+                                            if ui
+                                                .selectable_label(
+                                                    format.alignment == TableCellAlignment::Left,
+                                                    "Left",
+                                                )
+                                                .clicked()
+                                            {
+                                                format.alignment = TableCellAlignment::Left;
+                                                cell_changed = true;
+                                            }
+                                            if ui
+                                                .selectable_label(
+                                                    format.alignment == TableCellAlignment::Center,
+                                                    "Center",
+                                                )
+                                                .clicked()
+                                            {
+                                                format.alignment = TableCellAlignment::Center;
+                                                cell_changed = true;
+                                            }
+                                            if ui
+                                                .selectable_label(
+                                                    format.alignment == TableCellAlignment::Right,
+                                                    "Right",
+                                                )
+                                                .clicked()
+                                            {
+                                                format.alignment = TableCellAlignment::Right;
+                                                cell_changed = true;
+                                            }
+                                        });
+                                        ui.horizontal(|ui| {
+                                            ui.label("Vertical");
+                                            cell_changed |= ui
+                                                .selectable_value(
+                                                    &mut format.vertical_alignment,
+                                                    TableCellVerticalAlignment::Top,
+                                                    "Top",
+                                                )
+                                                .changed();
+                                            cell_changed |= ui
+                                                .selectable_value(
+                                                    &mut format.vertical_alignment,
+                                                    TableCellVerticalAlignment::Center,
+                                                    "Middle",
+                                                )
+                                                .changed();
+                                            cell_changed |= ui
+                                                .selectable_value(
+                                                    &mut format.vertical_alignment,
+                                                    TableCellVerticalAlignment::Bottom,
+                                                    "Bottom",
+                                                )
+                                                .changed();
+                                        });
+                                        ui.horizontal(|ui| {
+                                            ui.label("Fill");
+                                            let mut background =
+                                                format.background.map_or(Color32::WHITE, |rgb| {
+                                                    Color32::from_rgb(rgb[0], rgb[1], rgb[2])
+                                                });
+                                            if ui.color_edit_button_srgba(&mut background).changed()
+                                            {
+                                                format.background = Some([
+                                                    background.r(),
+                                                    background.g(),
+                                                    background.b(),
+                                                ]);
+                                                cell_changed = true;
+                                            }
+                                            if ui.small_button("Clear").clicked() {
+                                                format.background = None;
+                                                cell_changed = true;
+                                            }
+                                        });
+                                        ui.horizontal(|ui| {
+                                            cell_changed |=
+                                                ui.checkbox(&mut format.bold, "Bold").changed();
+                                            cell_changed |=
+                                                ui.checkbox(&mut format.italic, "Italic").changed();
+                                            cell_changed |= ui
+                                                .add(
+                                                    Slider::new(&mut format.font_size, 7.0..=40.0)
+                                                        .suffix(" pt"),
+                                                )
+                                                .changed();
+                                        });
+                                        ui.horizontal(|ui| {
+                                            ui.label("Text color");
+                                            let mut text_color =
+                                                format.text_color.map_or(Color32::BLACK, |rgb| {
+                                                    Color32::from_rgb(rgb[0], rgb[1], rgb[2])
+                                                });
+                                            if ui.color_edit_button_srgba(&mut text_color).changed()
+                                            {
+                                                format.text_color = Some([
+                                                    text_color.r(),
+                                                    text_color.g(),
+                                                    text_color.b(),
+                                                ]);
+                                                cell_changed = true;
+                                            }
+                                            if ui.small_button("Auto").clicked() {
+                                                format.text_color = None;
+                                                cell_changed = true;
+                                            }
+                                        });
+                                        let mut sides = format.borders.unwrap_or([true; 4]);
+                                        ui.horizontal(|ui| {
+                                            cell_changed |=
+                                                ui.checkbox(&mut sides[0], "Top").changed();
+                                            cell_changed |=
+                                                ui.checkbox(&mut sides[1], "Bottom").changed();
+                                            cell_changed |=
+                                                ui.checkbox(&mut sides[2], "Left").changed();
+                                            cell_changed |=
+                                                ui.checkbox(&mut sides[3], "Right").changed();
+                                        });
+                                        format.borders = Some(sides);
+                                        if cell_changed {
+                                            cell_format_update =
+                                                Some((position, row, column, format));
+                                        }
+                                    }
+                                }
+                            }
+                            if ui.button("Edit selected table…").clicked() {
+                                edit_table = true;
+                            }
+                        } else {
+                            ui.separator();
+                            ui.label(RichText::new("New cell defaults").strong());
+                            let mut format = self.table_cell_default.clone();
+                            let mut changed = false;
                             ui.horizontal(|ui| {
                                 ui.label("Align");
-                                if ui.selectable_label(format.alignment == TableCellAlignment::Left, "Left").clicked() { format.alignment = TableCellAlignment::Left; cell_changed = true; }
-                                if ui.selectable_label(format.alignment == TableCellAlignment::Center, "Center").clicked() { format.alignment = TableCellAlignment::Center; cell_changed = true; }
-                                if ui.selectable_label(format.alignment == TableCellAlignment::Right, "Right").clicked() { format.alignment = TableCellAlignment::Right; cell_changed = true; }
+                                changed |= ui
+                                    .selectable_value(
+                                        &mut format.alignment,
+                                        TableCellAlignment::Left,
+                                        "Left",
+                                    )
+                                    .changed();
+                                changed |= ui
+                                    .selectable_value(
+                                        &mut format.alignment,
+                                        TableCellAlignment::Center,
+                                        "Center",
+                                    )
+                                    .changed();
+                                changed |= ui
+                                    .selectable_value(
+                                        &mut format.alignment,
+                                        TableCellAlignment::Right,
+                                        "Right",
+                                    )
+                                    .changed();
                             });
                             ui.horizontal(|ui| {
-                                ui.label("Vertical");
-                                cell_changed |= ui.selectable_value(&mut format.vertical_alignment, TableCellVerticalAlignment::Top, "Top").changed();
-                                cell_changed |= ui.selectable_value(&mut format.vertical_alignment, TableCellVerticalAlignment::Center, "Middle").changed();
-                                cell_changed |= ui.selectable_value(&mut format.vertical_alignment, TableCellVerticalAlignment::Bottom, "Bottom").changed();
+                                changed |= ui.checkbox(&mut format.bold, "Bold").changed();
+                                changed |= ui.checkbox(&mut format.italic, "Italic").changed();
+                                changed |= ui
+                                    .add(
+                                        Slider::new(&mut format.font_size, 7.0..=40.0)
+                                            .suffix(" pt"),
+                                    )
+                                    .changed();
                             });
                             ui.horizontal(|ui| {
                                 ui.label("Fill");
-                                let mut background = format.background.map_or(Color32::WHITE, |rgb| Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
-                                if ui.color_edit_button_srgba(&mut background).changed() {
-                                    format.background = Some([background.r(), background.g(), background.b()]);
-                                    cell_changed = true;
+                                let mut fill = format.background.map_or(Color32::WHITE, |rgb| {
+                                    Color32::from_rgb(rgb[0], rgb[1], rgb[2])
+                                });
+                                if ui.color_edit_button_srgba(&mut fill).changed() {
+                                    format.background = Some([fill.r(), fill.g(), fill.b()]);
+                                    changed = true;
                                 }
-                                if ui.small_button("Clear").clicked() { format.background = None; cell_changed = true; }
-                            });
-                            ui.horizontal(|ui| {
-                                cell_changed |= ui.checkbox(&mut format.bold, "Bold").changed();
-                                cell_changed |= ui.checkbox(&mut format.italic, "Italic").changed();
-                                cell_changed |= ui.add(Slider::new(&mut format.font_size, 7.0..=40.0).suffix(" pt")).changed();
-                            });
-                            ui.horizontal(|ui| {
-                                ui.label("Text color");
-                                let mut text_color = format.text_color.map_or(Color32::BLACK, |rgb| Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
+                                if ui.small_button("Clear").clicked() {
+                                    format.background = None;
+                                    changed = true;
+                                }
+                                ui.label("Text");
+                                let mut text_color =
+                                    format.text_color.map_or(Color32::BLACK, |rgb| {
+                                        Color32::from_rgb(rgb[0], rgb[1], rgb[2])
+                                    });
                                 if ui.color_edit_button_srgba(&mut text_color).changed() {
-                                    format.text_color = Some([text_color.r(), text_color.g(), text_color.b()]);
-                                    cell_changed = true;
+                                    format.text_color =
+                                        Some([text_color.r(), text_color.g(), text_color.b()]);
+                                    changed = true;
                                 }
-                                if ui.small_button("Auto").clicked() { format.text_color = None; cell_changed = true; }
+                                if ui.small_button("Auto").clicked() {
+                                    format.text_color = None;
+                                    changed = true;
+                                }
                             });
-                            let mut sides = format.borders.unwrap_or([true; 4]);
-                            ui.horizontal(|ui| {
-                                cell_changed |= ui.checkbox(&mut sides[0], "Top").changed();
-                                cell_changed |= ui.checkbox(&mut sides[1], "Bottom").changed();
-                                cell_changed |= ui.checkbox(&mut sides[2], "Left").changed();
-                                cell_changed |= ui.checkbox(&mut sides[3], "Right").changed();
-                            });
-                            format.borders = Some(sides);
-                            if cell_changed {
-                                cell_format_update = Some((position, row, column, format));
+                            if changed {
+                                default_cell_format_update = Some(format);
                             }
                         }
-                    }
-                }
-                if ui.button("Edit selected table…").clicked() {
-                    edit_table = true;
-                }
-            } else {
-                ui.separator();
-                ui.label(RichText::new("New cell defaults").strong());
-                let mut format = self.table_cell_default.clone();
-                let mut changed = false;
-                ui.horizontal(|ui| {
-                    ui.label("Align");
-                    changed |= ui.selectable_value(&mut format.alignment, TableCellAlignment::Left, "Left").changed();
-                    changed |= ui.selectable_value(&mut format.alignment, TableCellAlignment::Center, "Center").changed();
-                    changed |= ui.selectable_value(&mut format.alignment, TableCellAlignment::Right, "Right").changed();
-                });
-                ui.horizontal(|ui| {
-                    changed |= ui.checkbox(&mut format.bold, "Bold").changed();
-                    changed |= ui.checkbox(&mut format.italic, "Italic").changed();
-                    changed |= ui.add(Slider::new(&mut format.font_size, 7.0..=40.0).suffix(" pt")).changed();
-                });
-                ui.horizontal(|ui| {
-                    ui.label("Fill");
-                    let mut fill = format.background.map_or(Color32::WHITE, |rgb| Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
-                    if ui.color_edit_button_srgba(&mut fill).changed() {
-                        format.background = Some([fill.r(), fill.g(), fill.b()]);
-                        changed = true;
-                    }
-                    if ui.small_button("Clear").clicked() { format.background = None; changed = true; }
-                    ui.label("Text");
-                    let mut text_color = format.text_color.map_or(Color32::BLACK, |rgb| Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
-                    if ui.color_edit_button_srgba(&mut text_color).changed() {
-                        format.text_color = Some([text_color.r(), text_color.g(), text_color.b()]);
-                        changed = true;
-                    }
-                    if ui.small_button("Auto").clicked() { format.text_color = None; changed = true; }
-                });
-                if changed { default_cell_format_update = Some(format); }
-            }
-            });
-        });
+                    });
+            },
+        );
         self.table_picker_size = [preview.0, preview.1];
 
         if let Some(style) = picked_style {
@@ -1241,7 +1634,15 @@ impl RustWordApp {
             }
         }
         if let Some((position, row, column, format)) = cell_format_update {
-            self.apply_editor_action(EditorAction::FormatTableCell { position, row, column, format }, ui.ctx());
+            self.apply_editor_action(
+                EditorAction::FormatTableCell {
+                    position,
+                    row,
+                    column,
+                    format,
+                },
+                ui.ctx(),
+            );
         }
         if let Some(format) = default_cell_format_update {
             self.table_cell_default = format;
@@ -1259,7 +1660,11 @@ impl RustWordApp {
                 cell_width_pt: self.table_cell_width_pt,
                 row_height_pt: self.table_row_height_pt,
                 border_width_pt: self.table_border_width_pt,
-                border_color: [self.table_border_color.r(), self.table_border_color.g(), self.table_border_color.b()],
+                border_color: [
+                    self.table_border_color.r(),
+                    self.table_border_color.g(),
+                    self.table_border_color.b(),
+                ],
                 column_widths_pt: Vec::new(),
                 row_heights_pt: Vec::new(),
                 merged_cells: Vec::new(),
@@ -1279,9 +1684,19 @@ impl RustWordApp {
     }
 
     fn set_selected_table_style(&mut self, position: usize, style: TableStyle) {
-        let Some(mut element) = self.document.inline_element_at(position).cloned() else { return };
-        let InlineElement::Table { style: current_style, .. } = &mut element else { return };
-        if *current_style == style { return; }
+        let Some(mut element) = self.document.inline_element_at(position).cloned() else {
+            return;
+        };
+        let InlineElement::Table {
+            style: current_style,
+            ..
+        } = &mut element
+        else {
+            return;
+        };
+        if *current_style == style {
+            return;
+        }
         *current_style = style;
         self.record_history();
         self.document.replace_inline_element(position, element);
@@ -1305,19 +1720,36 @@ impl RustWordApp {
             self.refresh_dirty();
             return;
         }
-        let Some(mut element) = self.document.inline_element_at(position).cloned() else { return };
+        let Some(mut element) = self.document.inline_element_at(position).cloned() else {
+            return;
+        };
         let InlineElement::Table {
-            cells, border_width_pt, border_color, row_height_pt, row_heights_pt,
-            cell_width_pt, column_widths_pt, merged_cells, cell_formats, ..
-        } = &mut element else { return };
+            cells,
+            border_width_pt,
+            border_color,
+            row_height_pt,
+            row_heights_pt,
+            cell_width_pt,
+            column_widths_pt,
+            merged_cells,
+            cell_formats,
+            ..
+        } = &mut element
+        else {
+            return;
+        };
         let mut changed = false;
         let columns = cells.iter().map(Vec::len).max().unwrap_or(1).max(1);
         match operation {
             Some(TableOperation::InsertRow(index)) if cells.len() < 50 => {
                 let index = index.min(cells.len());
                 cells.insert(index, vec![String::new(); columns]);
-                if !cell_formats.is_empty() { cell_formats.insert(index, vec![TableCellFormat::default(); columns]); }
-                if !row_heights_pt.is_empty() { row_heights_pt.insert(index, *row_height_pt); }
+                if !cell_formats.is_empty() {
+                    cell_formats.insert(index, vec![TableCellFormat::default(); columns]);
+                }
+                if !row_heights_pt.is_empty() {
+                    row_heights_pt.insert(index, *row_height_pt);
+                }
                 merged_cells.clear();
                 changed = true;
                 self.selected_table_cell = Some((index, 0));
@@ -1325,8 +1757,12 @@ impl RustWordApp {
             }
             Some(TableOperation::DeleteRow(index)) if cells.len() > 1 && index < cells.len() => {
                 cells.remove(index);
-                if index < cell_formats.len() { cell_formats.remove(index); }
-                if index < row_heights_pt.len() { row_heights_pt.remove(index); }
+                if index < cell_formats.len() {
+                    cell_formats.remove(index);
+                }
+                if index < row_heights_pt.len() {
+                    row_heights_pt.remove(index);
+                }
                 merged_cells.clear();
                 changed = true;
                 let row = index.min(cells.len() - 1);
@@ -1335,18 +1771,36 @@ impl RustWordApp {
             }
             Some(TableOperation::InsertColumn(index)) if columns < 24 => {
                 let index = index.min(columns);
-                for row in cells.iter_mut() { row.insert(index, String::new()); }
-                for row in cell_formats.iter_mut() { if !row.is_empty() { row.insert(index, TableCellFormat::default()); } }
-                if !column_widths_pt.is_empty() { column_widths_pt.insert(index, *cell_width_pt); }
+                for row in cells.iter_mut() {
+                    row.insert(index, String::new());
+                }
+                for row in cell_formats.iter_mut() {
+                    if !row.is_empty() {
+                        row.insert(index, TableCellFormat::default());
+                    }
+                }
+                if !column_widths_pt.is_empty() {
+                    column_widths_pt.insert(index, *cell_width_pt);
+                }
                 merged_cells.clear();
                 changed = true;
                 self.selected_table_cell = Some((0, index));
                 self.table_cell_anchor = self.selected_table_cell;
             }
             Some(TableOperation::DeleteColumn(index)) if columns > 1 && index < columns => {
-                for row in cells.iter_mut() { if index < row.len() { row.remove(index); } }
-                for row in cell_formats.iter_mut() { if index < row.len() { row.remove(index); } }
-                if index < column_widths_pt.len() { column_widths_pt.remove(index); }
+                for row in cells.iter_mut() {
+                    if index < row.len() {
+                        row.remove(index);
+                    }
+                }
+                for row in cell_formats.iter_mut() {
+                    if index < row.len() {
+                        row.remove(index);
+                    }
+                }
+                if index < column_widths_pt.len() {
+                    column_widths_pt.remove(index);
+                }
                 merged_cells.clear();
                 changed = true;
                 let column = index.min(columns - 2);
@@ -1363,7 +1817,9 @@ impl RustWordApp {
                     for row in top..=bottom {
                         for column in left..=right {
                             if let Some(cell) = cells.get(row).and_then(|cells| cells.get(column)) {
-                                if !cell.is_empty() { parts.push(cell.clone()); }
+                                if !cell.is_empty() {
+                                    parts.push(cell.clone());
+                                }
                             }
                         }
                     }
@@ -1372,14 +1828,27 @@ impl RustWordApp {
                         for column in left..=right {
                             if row != top || column != left {
                                 cells[row][column].clear();
-                                if let Some(format) = cell_formats.get_mut(row).and_then(|row| row.get_mut(column)) {
+                                if let Some(format) = cell_formats
+                                    .get_mut(row)
+                                    .and_then(|row| row.get_mut(column))
+                                {
                                     *format = TableCellFormat::default();
                                 }
                             }
                         }
                     }
-                    merged_cells.retain(|merged| merged.row > bottom || merged.row + merged.row_span - 1 < top || merged.column > right || merged.column + merged.column_span - 1 < left);
-                    merged_cells.push(MergedCell { row: top, column: left, row_span: bottom - top + 1, column_span: right - left + 1 });
+                    merged_cells.retain(|merged| {
+                        merged.row > bottom
+                            || merged.row + merged.row_span - 1 < top
+                            || merged.column > right
+                            || merged.column + merged.column_span - 1 < left
+                    });
+                    merged_cells.push(MergedCell {
+                        row: top,
+                        column: left,
+                        row_span: bottom - top + 1,
+                        column_span: right - left + 1,
+                    });
                     self.selected_table_cell = Some((top, left));
                     self.table_cell_anchor = self.selected_table_cell;
                     changed = true;
@@ -1387,16 +1856,23 @@ impl RustWordApp {
             }
             Some(TableOperation::Split(row, column)) => {
                 if let Some(index) = merged_cells.iter().position(|merged| {
-                    row >= merged.row && row < merged.row + merged.row_span
-                        && column >= merged.column && column < merged.column + merged.column_span
+                    row >= merged.row
+                        && row < merged.row + merged.row_span
+                        && column >= merged.column
+                        && column < merged.column + merged.column_span
                 }) {
                     merged_cells.remove(index);
                     changed = true;
                 }
             }
-            Some(TableOperation::ClearCell(row, column)) if row < cells.len() && column < columns => {
+            Some(TableOperation::ClearCell(row, column))
+                if row < cells.len() && column < columns =>
+            {
                 cells[row][column].clear();
-                if let Some(format) = cell_formats.get_mut(row).and_then(|row| row.get_mut(column)) {
+                if let Some(format) = cell_formats
+                    .get_mut(row)
+                    .and_then(|row| row.get_mut(column))
+                {
                     *format = TableCellFormat::default();
                 }
                 changed = true;
@@ -1408,7 +1884,9 @@ impl RustWordApp {
             *border_color = color;
             changed = true;
         }
-        if !changed { return; }
+        if !changed {
+            return;
+        }
         self.record_history();
         self.document.replace_inline_element(position, element);
         self.selected_block = Some(position);
@@ -1420,11 +1898,29 @@ impl RustWordApp {
         position: usize,
         flags: (bool, bool, bool, bool, bool, bool),
     ) {
-        let Some(mut element) = self.document.inline_element_at(position).cloned() else { return };
+        let Some(mut element) = self.document.inline_element_at(position).cloned() else {
+            return;
+        };
         let InlineElement::Table {
-            header_row, total_row, first_column, last_column, banded_rows, banded_columns, ..
-        } = &mut element else { return };
-        (*header_row, *total_row, *first_column, *last_column, *banded_rows, *banded_columns) = flags;
+            header_row,
+            total_row,
+            first_column,
+            last_column,
+            banded_rows,
+            banded_columns,
+            ..
+        } = &mut element
+        else {
+            return;
+        };
+        (
+            *header_row,
+            *total_row,
+            *first_column,
+            *last_column,
+            *banded_rows,
+            *banded_columns,
+        ) = flags;
         self.record_history();
         self.document.replace_inline_element(position, element);
         self.refresh_dirty();
@@ -1460,7 +1956,11 @@ impl RustWordApp {
             }
             InsertDialog::Shape => {
                 let [width_pt, height_pt] = self.shape_size;
-                if !width_pt.is_finite() || !height_pt.is_finite() || width_pt <= 0.0 || height_pt <= 0.0 {
+                if !width_pt.is_finite()
+                    || !height_pt.is_finite()
+                    || width_pt <= 0.0
+                    || height_pt <= 0.0
+                {
                     Err("Shape width and height must be positive numbers.".to_string())
                 } else {
                     Ok(InlineElement::Shape {
@@ -1487,15 +1987,36 @@ impl RustWordApp {
                 return false;
             }
         };
-        if let (Some(InlineElement::Table {
-            header_row, total_row, first_column, last_column, banded_rows, banded_columns,
-            column_widths_pt, row_heights_pt, merged_cells, cell_formats, ..
-        }), InlineElement::Table {
-            cells, header_row: next_header, total_row: next_total, first_column: next_first,
-            last_column: next_last, banded_rows: next_banded_rows, banded_columns: next_banded_columns,
-            column_widths_pt: next_widths, row_heights_pt: next_heights,
-            merged_cells: next_merged, cell_formats: next_formats, ..
-        }) = (self.edit_element_original.as_ref(), &mut element) {
+        if let (
+            Some(InlineElement::Table {
+                header_row,
+                total_row,
+                first_column,
+                last_column,
+                banded_rows,
+                banded_columns,
+                column_widths_pt,
+                row_heights_pt,
+                merged_cells,
+                cell_formats,
+                ..
+            }),
+            InlineElement::Table {
+                cells,
+                header_row: next_header,
+                total_row: next_total,
+                first_column: next_first,
+                last_column: next_last,
+                banded_rows: next_banded_rows,
+                banded_columns: next_banded_columns,
+                column_widths_pt: next_widths,
+                row_heights_pt: next_heights,
+                merged_cells: next_merged,
+                cell_formats: next_formats,
+                ..
+            },
+        ) = (self.edit_element_original.as_ref(), &mut element)
+        {
             *next_header = *header_row;
             *next_total = *total_row;
             *next_first = *first_column;
@@ -1504,30 +2025,63 @@ impl RustWordApp {
             *next_banded_columns = *banded_columns;
             *next_widths = column_widths_pt.clone();
             *next_heights = row_heights_pt.iter().copied().take(cells.len()).collect();
-            *next_formats = cells.iter().enumerate().map(|(row, cells)| {
-                (0..cells.len()).map(|column| {
-                    cell_formats.get(row).and_then(|row| row.get(column)).cloned().unwrap_or_default()
-                }).collect()
-            }).collect();
-            *next_merged = merged_cells.iter().filter(|merged| {
-                merged.row + merged.row_span <= cells.len()
-                    && cells.iter().all(|row| merged.column + merged.column_span <= row.len())
-            }).cloned().collect();
+            *next_formats = cells
+                .iter()
+                .enumerate()
+                .map(|(row, cells)| {
+                    (0..cells.len())
+                        .map(|column| {
+                            cell_formats
+                                .get(row)
+                                .and_then(|row| row.get(column))
+                                .cloned()
+                                .unwrap_or_default()
+                        })
+                        .collect()
+                })
+                .collect();
+            *next_merged = merged_cells
+                .iter()
+                .filter(|merged| {
+                    merged.row + merged.row_span <= cells.len()
+                        && cells
+                            .iter()
+                            .all(|row| merged.column + merged.column_span <= row.len())
+                })
+                .cloned()
+                .collect();
         }
         if self.editing_block.is_none() {
-            if let InlineElement::Table { cells, cell_formats, .. } = &mut element {
-                *cell_formats = cells.iter()
+            if let InlineElement::Table {
+                cells,
+                cell_formats,
+                ..
+            } = &mut element
+            {
+                *cell_formats = cells
+                    .iter()
                     .map(|row| vec![self.table_cell_default.clone(); row.len()])
                     .collect();
             }
         }
         match &mut element {
-            InlineElement::Table { style, cell_width_pt, row_height_pt, border_width_pt, border_color, .. } => {
+            InlineElement::Table {
+                style,
+                cell_width_pt,
+                row_height_pt,
+                border_width_pt,
+                border_color,
+                ..
+            } => {
                 *style = self.table_style;
                 *cell_width_pt = self.table_cell_width_pt.clamp(30.0, 600.0);
                 *row_height_pt = self.table_row_height_pt.clamp(16.0, 180.0);
                 *border_width_pt = self.table_border_width_pt.clamp(0.0, 6.0);
-                *border_color = [self.table_border_color.r(), self.table_border_color.g(), self.table_border_color.b()];
+                *border_color = [
+                    self.table_border_color.r(),
+                    self.table_border_color.g(),
+                    self.table_border_color.b(),
+                ];
             }
             InlineElement::Chart { kind, colors, .. } => {
                 *kind = self.chart_kind;
@@ -1587,36 +2141,66 @@ impl RustWordApp {
 
     fn find_next(&mut self) -> bool {
         let query: Vec<char> = self.find_text.chars().collect();
-        if query.is_empty() { return false; }
+        if query.is_empty() {
+            return false;
+        }
         let text: Vec<char> = self.document.plain_text().chars().collect();
         let from = self.caret.min(text.len());
-        let matches_at = |start: usize| text.get(start..start + query.len()).is_some_and(|slice| {
-            slice.iter().zip(&query).all(|(a, b)| chars_match_ignore_case(*a, *b))
-        });
-        let found = (from..=text.len().saturating_sub(query.len())).find(|at| matches_at(*at))
-            .or_else(|| (0..from.min(text.len().saturating_sub(query.len()) + 1)).find(|at| matches_at(*at)));
+        let matches_at = |start: usize| {
+            text.get(start..start + query.len()).is_some_and(|slice| {
+                slice
+                    .iter()
+                    .zip(&query)
+                    .all(|(a, b)| chars_match_ignore_case(*a, *b))
+            })
+        };
+        let found = (from..=text.len().saturating_sub(query.len()))
+            .find(|at| matches_at(*at))
+            .or_else(|| {
+                (0..from.min(text.len().saturating_sub(query.len()) + 1)).find(|at| matches_at(*at))
+            });
         if let Some(start) = found {
             self.anchor = Some(start);
             self.caret = start + query.len();
             self.selected_block = None;
             self.scroll_document_caret = true;
             true
-        } else { false }
+        } else {
+            false
+        }
     }
 
     fn replace_current(&mut self) -> bool {
-        if self.find_text.is_empty() { return false; }
+        if self.find_text.is_empty() {
+            return false;
+        }
         let (start, end) = self.selection();
-        let selected: String = self.document.plain_text().chars().skip(start).take(end - start).collect();
+        let selected: String = self
+            .document
+            .plain_text()
+            .chars()
+            .skip(start)
+            .take(end - start)
+            .collect();
         let selected_chars: Vec<char> = selected.chars().collect();
         let find_chars: Vec<char> = self.find_text.chars().collect();
         if selected_chars.len() != find_chars.len()
-            || !selected_chars.iter().zip(&find_chars).all(|(a, b)| chars_match_ignore_case(*a, *b))
-        { return self.find_next(); }
+            || !selected_chars
+                .iter()
+                .zip(&find_chars)
+                .all(|(a, b)| chars_match_ignore_case(*a, *b))
+        {
+            return self.find_next();
+        }
         self.record_history();
         let insert_at = self.remove_range(start, end);
-        let new_end = self.document.insert_text(insert_at, &self.replace_text, self.typing_style);
-        if self.document.track_changes { self.document.mark_change(insert_at, new_end, ChangeMark::Inserted); }
+        let new_end = self
+            .document
+            .insert_text(insert_at, &self.replace_text, self.typing_style);
+        if self.document.track_changes {
+            self.document
+                .mark_change(insert_at, new_end, ChangeMark::Inserted);
+        }
         self.anchor = Some(insert_at);
         self.caret = new_end;
         self.scroll_document_caret = true;
@@ -1626,24 +2210,39 @@ impl RustWordApp {
 
     fn replace_all(&mut self) -> usize {
         let query: Vec<char> = self.find_text.chars().collect();
-        if query.is_empty() { return 0; }
+        if query.is_empty() {
+            return 0;
+        }
         let mut count = 0;
         let mut pos = 0;
         let text: Vec<char> = self.document.plain_text().chars().collect();
         let mut starts = Vec::new();
         while pos + query.len() <= text.len() {
-            if text[pos..pos + query.len()].iter().zip(&query).all(|(a, b)| chars_match_ignore_case(*a, *b)) {
+            if text[pos..pos + query.len()]
+                .iter()
+                .zip(&query)
+                .all(|(a, b)| chars_match_ignore_case(*a, *b))
+            {
                 starts.push(pos);
                 pos += query.len();
-            } else { pos += 1; }
+            } else {
+                pos += 1;
+            }
         }
-        if starts.is_empty() { return 0; }
+        if starts.is_empty() {
+            return 0;
+        }
         self.record_history();
         for start in starts.into_iter().rev() {
             let end = start + query.len();
             let insert_at = self.remove_range(start, end);
-            let new_end = self.document.insert_text(insert_at, &self.replace_text, self.typing_style);
-            if self.document.track_changes { self.document.mark_change(insert_at, new_end, ChangeMark::Inserted); }
+            let new_end =
+                self.document
+                    .insert_text(insert_at, &self.replace_text, self.typing_style);
+            if self.document.track_changes {
+                self.document
+                    .mark_change(insert_at, new_end, ChangeMark::Inserted);
+            }
             count += 1;
         }
         self.caret = self.document.len();
@@ -1655,14 +2254,18 @@ impl RustWordApp {
 
     fn begin_comment(&mut self) {
         let (mut start, mut end) = self.selection();
-        if start == end { (start, end) = self.document.word_bounds(self.caret); }
+        if start == end {
+            (start, end) = self.document.word_bounds(self.caret);
+        }
         self.comment_anchor = (start, end);
         self.comment_draft.clear();
         self.show_comments = true;
     }
 
     fn add_comment(&mut self) {
-        if self.comment_draft.trim().is_empty() { return; }
+        if self.comment_draft.trim().is_empty() {
+            return;
+        }
         self.record_history();
         self.document.comments.push(ReviewComment {
             start: self.comment_anchor.0,
@@ -1675,7 +2278,9 @@ impl RustWordApp {
     }
 
     fn accept_changes(&mut self) {
-        if !self.document.has_tracked_changes() { return; }
+        if !self.document.has_tracked_changes() {
+            return;
+        }
         self.record_history();
         self.document.accept_changes();
         self.refresh_dirty();
@@ -1691,10 +2296,27 @@ impl RustWordApp {
             Ok(session) => {
                 self.collaboration = Some(session);
                 self.collaboration_last_sent = None;
-                self.set_notice("Document sharing is ready. Give the other editor this computer's LAN address and port.", false);
+                self.set_notice("Sharing is ready. Copy a browser link; internet guests need a public route to this port.", false);
             }
             Err(error) => self.set_notice(error, true),
         }
+    }
+
+    fn browser_share_link(&self) -> Option<String> {
+        let token = self.collaboration.as_ref()?.browser_token()?;
+        let public_address = self.collaboration_public_address.trim();
+        if public_address.starts_with("http://") || public_address.starts_with("https://") {
+            let base = public_address.trim_end_matches('/');
+            return Some(format!("{base}/?token={token}"));
+        }
+        let host = if public_address.is_empty() {
+            crate::collaboration::local_ipv4_address().unwrap_or_else(|| "127.0.0.1".to_owned())
+        } else if public_address.contains(':') {
+            public_address.to_owned()
+        } else {
+            format!("{public_address}:{}", self.collaboration_port)
+        };
+        Some(format!("http://{host}/?token={token}"))
     }
 
     fn join_collaboration(&mut self) {
@@ -1709,18 +2331,32 @@ impl RustWordApp {
     }
 
     fn sync_collaboration(&mut self, ctx: &egui::Context) {
-        let received = self.collaboration.as_ref().and_then(|session| session.receive_latest());
-        if let Some(document) = received.filter(|document| document != &self.document) {
-            self.document = document;
-            self.caret = self.caret.min(self.document.len());
-            self.anchor = None;
-            self.selected_block = None;
-            self.selected_table_cell = None;
-            self.undo.clear();
-            self.redo.clear();
-            self.refresh_dirty();
-            self.collaboration_last_sent = Some(self.document.clone());
-            self.set_notice("A collaborator updated the shared document.", false);
+        let received = self
+            .collaboration
+            .as_ref()
+            .and_then(|session| session.receive_latest());
+        if let Some(mut document) = received {
+            if self.is_edit_locked() {
+                if document != self.document {
+                    self.collaboration_last_sent = None;
+                    self.set_notice("This document is locked; the collaborator update was declined.", true);
+                }
+            } else {
+                document.read_only = self.document.read_only;
+                document.edit_password = self.document.edit_password.clone();
+                if document != self.document {
+                    self.document = document;
+                    self.caret = self.caret.min(self.document.len());
+                    self.anchor = None;
+                    self.selected_block = None;
+                    self.selected_table_cell = None;
+                    self.undo.clear();
+                    self.redo.clear();
+                    self.refresh_dirty();
+                    self.collaboration_last_sent = Some(self.document.clone());
+                    self.set_notice("A collaborator updated the shared document.", false);
+                }
+            }
         }
         if let Some(session) = &self.collaboration {
             let current = self.document.clone();
@@ -1740,7 +2376,11 @@ impl RustWordApp {
         match serde_json::to_string(&content) {
             Ok(content_json) => {
                 self.document.versions.push(DocumentVersion {
-                    label: if label.trim().is_empty() { "Version".into() } else { label.trim().to_owned() },
+                    label: if label.trim().is_empty() {
+                        "Version".into()
+                    } else {
+                        label.trim().to_owned()
+                    },
                     created_at: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
                     content_json,
                 });
@@ -1751,7 +2391,9 @@ impl RustWordApp {
     }
 
     fn restore_version(&mut self, index: usize) {
-        let Some(version) = self.document.versions.get(index).cloned() else { return };
+        let Some(version) = self.document.versions.get(index).cloned() else {
+            return;
+        };
         match serde_json::from_str::<Document>(&version.content_json) {
             Ok(mut restored) => {
                 self.record_history();
@@ -1768,45 +2410,78 @@ impl RustWordApp {
     }
 
     fn reject_changes(&mut self) {
-        if !self.document.has_tracked_changes() { return; }
+        if !self.document.has_tracked_changes() {
+            return;
+        }
         self.record_history();
         self.document.reject_changes();
         self.refresh_dirty();
     }
 
     fn choose_compare_document(&mut self) {
-        let Some(path) = file_dialog().add_filter("Supported documents", &["rwd", "rtf", "txt", "md"]).pick_file() else { return };
+        let Some(path) = file_dialog()
+            .add_filter("Supported documents", &["rwd", "rtf", "txt", "md"])
+            .pick_file()
+        else {
+            return;
+        };
         match file::load(&path) {
-            Ok(document) => { self.compare_document = Some(document); self.show_compare = true; }
+            Ok(document) => {
+                self.compare_document = Some(document);
+                self.show_compare = true;
+            }
             Err(error) => self.set_notice(error, true),
         }
     }
 
     fn apply_editor_action(&mut self, action: EditorAction, ctx: &egui::Context) {
+        if self.is_edit_locked()
+            && !matches!(
+                &action,
+                EditorAction::Selection { .. }
+                    | EditorAction::SelectTableCell { .. }
+                    | EditorAction::IgnoreMisspelling { .. }
+                    | EditorAction::OpenLink(_)
+            )
+        {
+            return;
+        }
         match action {
             EditorAction::Selection { caret, anchor } => {
                 self.caret = caret.min(self.document.len());
                 self.anchor = anchor;
                 let (start, end) = self.selection();
-                self.selected_block = if end == start + 1
-                    && self.document.inline_element_at(start).is_some()
-                {
-                    Some(start)
-                } else {
-                    None
-                };
+                self.selected_block =
+                    if end == start + 1 && self.document.inline_element_at(start).is_some() {
+                        Some(start)
+                    } else {
+                        None
+                    };
                 self.typing_style = self.document.style_at(self.selection().0);
             }
             EditorAction::Insert(text) => self.insert(text),
             EditorAction::IgnoreMisspelling { start, end } => {
                 let text = self.document.plain_text();
-                let word: String = text.chars().skip(start).take(end.saturating_sub(start)).collect();
+                let word: String = text
+                    .chars()
+                    .skip(start)
+                    .take(end.saturating_sub(start))
+                    .collect();
                 if !word.is_empty() {
-                    self.ignored_misspellings.insert((self.proofing_language, word));
+                    self.ignored_misspellings
+                        .insert((self.proofing_language, word));
                 }
             }
-            EditorAction::SelectTableCell { position, row, column, extend } => {
-                if matches!(self.document.inline_element_at(position), Some(InlineElement::Table { .. })) {
+            EditorAction::SelectTableCell {
+                position,
+                row,
+                column,
+                extend,
+            } => {
+                if matches!(
+                    self.document.inline_element_at(position),
+                    Some(InlineElement::Table { .. })
+                ) {
                     if self.selected_block != Some(position) || !extend {
                         self.table_cell_anchor = Some((row, column));
                     }
@@ -1816,15 +2491,37 @@ impl RustWordApp {
                     self.caret = position + 1;
                 }
             }
-            EditorAction::FormatTableCell { position, row, column, format } => {
-                let Some(mut element) = self.document.inline_element_at(position).cloned() else { return };
-                let InlineElement::Table { cells, cell_formats, .. } = &mut element else { return };
-                if row >= cells.len() || column >= cells[row].len() { return; }
-                if cell_formats.len() < cells.len() { cell_formats.resize_with(cells.len(), Vec::new); }
-                for (row_index, formats) in cell_formats.iter_mut().enumerate().take(cells.len()) {
-                    if formats.len() < cells[row_index].len() { formats.resize_with(cells[row_index].len(), TableCellFormat::default); }
+            EditorAction::FormatTableCell {
+                position,
+                row,
+                column,
+                format,
+            } => {
+                let Some(mut element) = self.document.inline_element_at(position).cloned() else {
+                    return;
+                };
+                let InlineElement::Table {
+                    cells,
+                    cell_formats,
+                    ..
+                } = &mut element
+                else {
+                    return;
+                };
+                if row >= cells.len() || column >= cells[row].len() {
+                    return;
                 }
-                if cell_formats[row][column] == format { return; }
+                if cell_formats.len() < cells.len() {
+                    cell_formats.resize_with(cells.len(), Vec::new);
+                }
+                for (row_index, formats) in cell_formats.iter_mut().enumerate().take(cells.len()) {
+                    if formats.len() < cells[row_index].len() {
+                        formats.resize_with(cells[row_index].len(), TableCellFormat::default);
+                    }
+                }
+                if cell_formats[row][column] == format {
+                    return;
+                }
                 self.record_history();
                 cell_formats[row][column] = format;
                 let borders = cell_formats[row][column].borders.unwrap_or([true; 4]);
@@ -1834,7 +2531,9 @@ impl RustWordApp {
                     (row, column.wrapping_sub(1), 3, borders[2]),
                     (row, column + 1, 2, borders[3]),
                 ] {
-                    if neighbor_row >= cells.len() || neighbor_column >= cells[neighbor_row].len() { continue; }
+                    if neighbor_row >= cells.len() || neighbor_column >= cells[neighbor_row].len() {
+                        continue;
+                    }
                     let neighbor = &mut cell_formats[neighbor_row][neighbor_column];
                     let mut neighbor_borders = neighbor.borders.unwrap_or([true; 4]);
                     neighbor_borders[neighbor_side] = enabled;
@@ -1845,10 +2544,21 @@ impl RustWordApp {
                 self.selected_table_cell = Some((row, column));
                 self.refresh_dirty();
             }
-            EditorAction::EditTableCell { position, row, column, value } => {
-                let Some(mut element) = self.document.inline_element_at(position).cloned() else { return };
-                let InlineElement::Table { cells, .. } = &mut element else { return };
-                if row >= cells.len() || column >= cells[row].len() || cells[row][column] == value { return; }
+            EditorAction::EditTableCell {
+                position,
+                row,
+                column,
+                value,
+            } => {
+                let Some(mut element) = self.document.inline_element_at(position).cloned() else {
+                    return;
+                };
+                let InlineElement::Table { cells, .. } = &mut element else {
+                    return;
+                };
+                if row >= cells.len() || column >= cells[row].len() || cells[row][column] == value {
+                    return;
+                }
                 self.record_history();
                 cells[row][column] = value;
                 self.document.replace_inline_element(position, element);
@@ -1861,12 +2571,29 @@ impl RustWordApp {
                     self.selected_block = Some(position);
                 }
             }
-            EditorAction::ResizeTable { position, cell_width_pt, row_height_pt } => {
-                let Some(mut element) = self.document.inline_element_at(position).cloned() else { return };
-                let InlineElement::Table { cell_width_pt: width, row_height_pt: height, column_widths_pt, row_heights_pt, .. } = &mut element else { return };
+            EditorAction::ResizeTable {
+                position,
+                cell_width_pt,
+                row_height_pt,
+            } => {
+                let Some(mut element) = self.document.inline_element_at(position).cloned() else {
+                    return;
+                };
+                let InlineElement::Table {
+                    cell_width_pt: width,
+                    row_height_pt: height,
+                    column_widths_pt,
+                    row_heights_pt,
+                    ..
+                } = &mut element
+                else {
+                    return;
+                };
                 let cell_width_pt = cell_width_pt.clamp(30.0, 600.0);
                 let row_height_pt = row_height_pt.clamp(16.0, 180.0);
-                if (*width - cell_width_pt).abs() < 0.01 && (*height - row_height_pt).abs() < 0.01 { return; }
+                if (*width - cell_width_pt).abs() < 0.01 && (*height - row_height_pt).abs() < 0.01 {
+                    return;
+                }
                 *width = cell_width_pt;
                 *height = row_height_pt;
                 column_widths_pt.clear();
@@ -1875,35 +2602,85 @@ impl RustWordApp {
                 self.selected_block = Some(position);
                 self.refresh_dirty();
             }
-            EditorAction::ResizeTableColumn { position, column, width_pt } => {
-                let Some(mut element) = self.document.inline_element_at(position).cloned() else { return };
-                let InlineElement::Table { cells, cell_width_pt, column_widths_pt, .. } = &mut element else { return };
+            EditorAction::ResizeTableColumn {
+                position,
+                column,
+                width_pt,
+            } => {
+                let Some(mut element) = self.document.inline_element_at(position).cloned() else {
+                    return;
+                };
+                let InlineElement::Table {
+                    cells,
+                    cell_width_pt,
+                    column_widths_pt,
+                    ..
+                } = &mut element
+                else {
+                    return;
+                };
                 let count = cells.iter().map(Vec::len).max().unwrap_or(1).max(1);
-                if column >= count { return; }
-                if column_widths_pt.len() < count { column_widths_pt.resize(count, *cell_width_pt); }
+                if column >= count {
+                    return;
+                }
+                if column_widths_pt.len() < count {
+                    column_widths_pt.resize(count, *cell_width_pt);
+                }
                 column_widths_pt[column] = width_pt.clamp(30.0, 600.0);
                 self.document.replace_inline_element(position, element);
                 self.selected_block = Some(position);
                 self.refresh_dirty();
             }
-            EditorAction::ResizeTableRow { position, row, height_pt } => {
-                let Some(mut element) = self.document.inline_element_at(position).cloned() else { return };
-                let InlineElement::Table { cells, row_height_pt, row_heights_pt, .. } = &mut element else { return };
-                if row >= cells.len() { return; }
-                if row_heights_pt.len() < cells.len() { row_heights_pt.resize(cells.len(), *row_height_pt); }
+            EditorAction::ResizeTableRow {
+                position,
+                row,
+                height_pt,
+            } => {
+                let Some(mut element) = self.document.inline_element_at(position).cloned() else {
+                    return;
+                };
+                let InlineElement::Table {
+                    cells,
+                    row_height_pt,
+                    row_heights_pt,
+                    ..
+                } = &mut element
+                else {
+                    return;
+                };
+                if row >= cells.len() {
+                    return;
+                }
+                if row_heights_pt.len() < cells.len() {
+                    row_heights_pt.resize(cells.len(), *row_height_pt);
+                }
                 row_heights_pt[row] = height_pt.clamp(16.0, 180.0);
                 self.document.replace_inline_element(position, element);
                 self.selected_block = Some(position);
                 self.refresh_dirty();
             }
             EditorAction::AddTableRowForTab(position) => {
-                let Some(mut element) = self.document.inline_element_at(position).cloned() else { return };
-                let InlineElement::Table { cells, row_height_pt, row_heights_pt, .. } = &mut element else { return };
-                if cells.len() >= 50 { return; }
+                let Some(mut element) = self.document.inline_element_at(position).cloned() else {
+                    return;
+                };
+                let InlineElement::Table {
+                    cells,
+                    row_height_pt,
+                    row_heights_pt,
+                    ..
+                } = &mut element
+                else {
+                    return;
+                };
+                if cells.len() >= 50 {
+                    return;
+                }
                 self.record_history();
                 let columns = cells.iter().map(Vec::len).max().unwrap_or(1).max(1);
                 cells.push(vec![String::new(); columns]);
-                if !row_heights_pt.is_empty() { row_heights_pt.push(*row_height_pt); }
+                if !row_heights_pt.is_empty() {
+                    row_heights_pt.push(*row_height_pt);
+                }
                 self.document.replace_inline_element(position, element);
                 self.selected_block = Some(position);
                 self.refresh_dirty();
@@ -1912,14 +2689,24 @@ impl RustWordApp {
                 self.update_selected_table(position, Some(TableOperation::InsertRow(row)), None);
             }
             EditorAction::MoveTable { position, target } => {
-                let Some(element) = self.document.inline_element_at(position).cloned() else { return };
-                if !matches!(element, InlineElement::Table { .. }) { return; }
+                let Some(element) = self.document.inline_element_at(position).cloned() else {
+                    return;
+                };
+                if !matches!(element, InlineElement::Table { .. }) {
+                    return;
+                }
                 let target = target.min(self.document.len());
-                if target == position || target == position + 1 { return; }
+                if target == position || target == position + 1 {
+                    return;
+                }
                 self.record_history();
                 let style = self.document.style_at(position);
                 self.document.delete_range(position, position + 1);
-                let adjusted_target = if target > position { target - 1 } else { target };
+                let adjusted_target = if target > position {
+                    target - 1
+                } else {
+                    target
+                };
                 let new_position = adjusted_target.min(self.document.len());
                 self.document.insert_element(new_position, element, style);
                 self.caret = new_position + 1;
@@ -2007,9 +2794,15 @@ impl RustWordApp {
     }
 
     fn toast(&mut self, ctx: &egui::Context) {
-        let Some(notice) = self.notice.as_ref() else { return };
+        let Some(notice) = self.notice.as_ref() else {
+            return;
+        };
         let notice = (notice.text.clone(), notice.error, notice.created);
-        let lifetime = if notice.1 { std::time::Duration::from_secs(8) } else { std::time::Duration::from_secs(4) };
+        let lifetime = if notice.1 {
+            std::time::Duration::from_secs(8)
+        } else {
+            std::time::Duration::from_secs(4)
+        };
         let elapsed = notice.2.elapsed();
         if elapsed >= lifetime {
             self.notice = None;
@@ -2046,14 +2839,20 @@ impl RustWordApp {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(icon).strong().color(icon_color).size(16.0));
                             ui.add_space(3.0);
-                            ui.label(RichText::new(&notice.0).size(12.5).color(Color32::from_rgb(45, 55, 68)));
+                            ui.label(
+                                RichText::new(&notice.0)
+                                    .size(12.5)
+                                    .color(Color32::from_rgb(45, 55, 68)),
+                            );
                             if ui.small_button("×").on_hover_text("Dismiss").clicked() {
                                 dismiss = true;
                             }
                         });
                     });
             });
-        if dismiss { self.notice = None; }
+        if dismiss {
+            self.notice = None;
+        }
     }
 
     fn reset_after_document_swap(&mut self) {
@@ -2073,6 +2872,8 @@ impl RustWordApp {
         self.document = Document::default();
         self.clean_document = Some(self.document.clone());
         self.path = None;
+        self.protected_password = None;
+        self.editing_unlocked = true;
         self.dirty = false;
         self.caret = 0;
         self.anchor = None;
@@ -2096,6 +2897,8 @@ impl RustWordApp {
         self.document = template_document(template);
         self.clean_document = None;
         self.path = None;
+        self.protected_password = None;
+        self.editing_unlocked = true;
         self.dirty = true;
         self.caret = 0;
         self.anchor = None;
@@ -2178,26 +2981,40 @@ impl RustWordApp {
     }
 
     fn open_path(&mut self, path: PathBuf) {
+        if file::is_password_protected(&path) {
+            self.pending_open_path = Some(path);
+            self.open_security_dialog(SecurityDialog::UnlockFile);
+            return;
+        }
         match file::load(&path) {
-            Ok(document) => {
-                self.document = document;
-                self.clean_document = Some(self.document.clone());
-                self.path = Some(path);
-                self.dirty = false;
-                self.caret = 0;
-                self.anchor = None;
-                self.typing_style = self.document.style_at(0);
-                self.undo.clear();
-                self.redo.clear();
-                self.reset_after_document_swap();
-                self.set_notice("Document opened", false);
-            }
+            Ok(document) => self.install_open_document(path, document, None),
             Err(error) => {
                 self.pending = None;
                 self.pending_open_path = None;
                 self.set_notice(error, true);
             }
         }
+    }
+
+    fn install_open_document(
+        &mut self,
+        path: PathBuf,
+        document: Document,
+        password: Option<String>,
+    ) {
+        self.document = document;
+        self.clean_document = Some(self.document.clone());
+        self.path = Some(path);
+        self.protected_password = password;
+        self.editing_unlocked = self.document.edit_password.is_none();
+        self.dirty = false;
+        self.caret = 0;
+        self.anchor = None;
+        self.typing_style = self.document.style_at(0);
+        self.undo.clear();
+        self.redo.clear();
+        self.reset_after_document_swap();
+        self.set_notice("Document opened", false);
     }
 
     fn save_document(&mut self) -> bool {
@@ -2208,10 +3025,16 @@ impl RustWordApp {
     }
 
     fn save_document_as(&mut self) -> bool {
-        let Some(mut path) = save_dialog()
-            .add_filter("RustWord document", &["rwd"])
-            .add_filter("Word-compatible Rich Text", &["rtf"])
-            .add_filter("Plain text", &["txt"])
+        let mut dialog = save_dialog();
+        if self.protected_password.is_some() {
+            dialog = dialog.add_filter("Password-protected RustWord document", &["rwd"]);
+        } else {
+            dialog = dialog
+                .add_filter("RustWord document", &["rwd"])
+                .add_filter("Word-compatible Rich Text", &["rtf"])
+                .add_filter("Plain text", &["txt"]);
+        }
+        let Some(mut path) = dialog
             .set_file_name(
                 self.path
                     .as_deref()
@@ -2235,9 +3058,17 @@ impl RustWordApp {
             return false;
         };
         if self.dirty {
-            self.save_version(format!("Saved {}", chrono::Local::now().format("%Y-%m-%d %H:%M")));
+            self.save_version(format!(
+                "Saved {}",
+                chrono::Local::now().format("%Y-%m-%d %H:%M")
+            ));
         }
-        match file::save(&path, &self.document) {
+        let saved = if let Some(password) = &self.protected_password {
+            file::save_with_password(&path, &self.document, password)
+        } else {
+            file::save(&path, &self.document)
+        };
+        match saved {
             Ok(()) => {
                 self.clean_document = Some(self.document.clone());
                 self.dirty = false;
@@ -2295,6 +3126,161 @@ impl RustWordApp {
             || self.show_compare
             || self.reference_dialog.is_some()
             || self.show_version_history
+            || self.security_dialog.is_some()
+            || self.show_properties
+    }
+
+    fn is_edit_locked(&self) -> bool {
+        self.document.read_only || (self.document.edit_password.is_some() && !self.editing_unlocked)
+    }
+
+    fn open_security_dialog(&mut self, dialog: SecurityDialog) {
+        self.security_password.clear();
+        self.security_password_confirm.clear();
+        self.security_open_read_only = false;
+        self.remove_edit_restriction_after_unlock = false;
+        self.security_dialog = Some(dialog);
+    }
+
+    fn apply_security_dialog(&mut self, dialog: SecurityDialog) -> bool {
+        match dialog {
+            SecurityDialog::ProtectFile => {
+                if self.security_password.len() < 10 {
+                    self.set_notice("Use a password with at least 10 characters.", true);
+                    return false;
+                }
+                if self.security_password != self.security_password_confirm {
+                    self.set_notice("The passwords do not match.", true);
+                    return false;
+                }
+                let verifier = match file::create_password_verifier(&self.security_password) {
+                    Ok(verifier) => verifier,
+                    Err(error) => {
+                        self.set_notice(error, true);
+                        return false;
+                    }
+                };
+                let previous_document = self.document.clone();
+                let previous = self.protected_password.clone();
+                self.record_history();
+                self.document.edit_password = Some(verifier);
+                self.document.read_only = false;
+                self.editing_unlocked = true;
+                self.refresh_dirty();
+                self.protected_password = Some(self.security_password.clone());
+                let is_native = self
+                    .path
+                    .as_deref()
+                    .and_then(Path::extension)
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("rwd"));
+                let saved = if is_native {
+                    self.save_to_path()
+                } else {
+                    self.save_document_as()
+                };
+                if !saved {
+                    self.document = previous_document;
+                    self.protected_password = previous;
+                    self.refresh_dirty();
+                    return false;
+                }
+                self.set_notice(
+                    "Password protection is on. Next time, enter it once and choose read-only or edit.",
+                    false,
+                );
+                true
+            }
+            SecurityDialog::UnlockFile => {
+                let Some(path) = self.pending_open_path.take() else {
+                    self.set_notice("The protected document path is no longer available.", true);
+                    return false;
+                };
+                match file::load_with_password(&path, &self.security_password) {
+                    Ok(mut document) => {
+                        let can_edit_with_file_password = document.edit_password.as_ref().is_none_or(
+                            |verifier| file::verify_password(&self.security_password, verifier),
+                        );
+                        document.read_only = self.security_open_read_only;
+                        self.install_open_document(
+                            path,
+                            document,
+                            Some(self.security_password.clone()),
+                        );
+                        self.editing_unlocked = can_edit_with_file_password;
+                        true
+                    }
+                    Err(error) => {
+                        self.pending_open_path = Some(path);
+                        self.set_notice(error, true);
+                        false
+                    }
+                }
+            }
+            SecurityDialog::SetEditPassword => {
+                if self.security_password.len() < 10 {
+                    self.set_notice("Use a password with at least 10 characters.", true);
+                    return false;
+                }
+                if self.security_password != self.security_password_confirm {
+                    self.set_notice("The passwords do not match.", true);
+                    return false;
+                }
+                match file::create_password_verifier(&self.security_password) {
+                    Ok(verifier) => {
+                        self.record_history();
+                        self.document.edit_password = Some(verifier);
+                        self.editing_unlocked = true;
+                        self.refresh_dirty();
+                        true
+                    }
+                    Err(error) => {
+                        self.set_notice(error, true);
+                        false
+                    }
+                }
+            }
+            SecurityDialog::UnlockEditing => {
+                let Some(verifier) = self.document.edit_password.as_ref() else {
+                    return true;
+                };
+                if file::verify_password(&self.security_password, verifier) {
+                    if self.remove_edit_restriction_after_unlock {
+                        self.record_history();
+                        self.document.edit_password = None;
+                        self.refresh_dirty();
+                    }
+                    self.remove_edit_restriction_after_unlock = false;
+                    self.editing_unlocked = true;
+                    true
+                } else {
+                    self.set_notice("The editing password is incorrect.", true);
+                    false
+                }
+            }
+        }
+    }
+
+    fn remove_personal_properties(&mut self) {
+        if self.document.properties.author.is_empty()
+            && self.document.properties.subject.is_empty()
+            && self.document.properties.keywords.is_empty()
+        {
+            self.set_notice(
+                "No personal information is stored in document properties.",
+                false,
+            );
+            return;
+        }
+        self.record_history();
+        self.document.properties.author.clear();
+        self.document.properties.subject.clear();
+        self.document.properties.keywords.clear();
+        self.refresh_dirty();
+        self.set_notice(
+            "Personal information removed from document properties.",
+            false,
+        );
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
@@ -2471,6 +3457,7 @@ impl RustWordApp {
                         (Tab::Review, "Review"),
                         (Tab::References, "References"),
                         (Tab::Collaboration, "Collaborate"),
+                        (Tab::Security, "Security"),
                     ] {
                         let selected = self.tab == tab && self.show_ribbon;
                         let button = Button::new(RichText::new(label).size(13.5))
@@ -2510,9 +3497,13 @@ impl RustWordApp {
         if !self.show_ribbon {
             return;
         }
-        const RIBBON_MARGIN_Y: f32 = 7.0;
+        const RIBBON_MARGIN_Y: f32 = 3.0;
         let (scroll_id, content_width, content_height) = match self.tab {
-            Tab::Home => ("ribbon-home", ribbon_row_width(&HOME_GROUPS), HOME_RIBBON_HEIGHT),
+            Tab::Home => (
+                "ribbon-home",
+                ribbon_row_width(&HOME_GROUPS),
+                HOME_RIBBON_HEIGHT,
+            ),
             Tab::Insert => (
                 "ribbon-insert",
                 ribbon_row_width(&INSERT_GROUPS),
@@ -2523,10 +3514,31 @@ impl RustWordApp {
                 ribbon_row_width(&LAYOUT_GROUPS),
                 LAYOUT_RIBBON_HEIGHT,
             ),
-            Tab::View => ("ribbon-view", ribbon_row_width(&VIEW_GROUPS), VIEW_RIBBON_HEIGHT),
-            Tab::Review => ("ribbon-review", ribbon_row_width(&REVIEW_GROUPS), REVIEW_RIBBON_HEIGHT),
-            Tab::References => ("ribbon-references", ribbon_row_width(&REFERENCES_GROUPS), REFERENCES_RIBBON_HEIGHT),
-            Tab::Collaboration => ("ribbon-collaboration", ribbon_row_width(&COLLABORATION_GROUPS), COLLABORATION_RIBBON_HEIGHT),
+            Tab::View => (
+                "ribbon-view",
+                ribbon_row_width(&VIEW_GROUPS),
+                VIEW_RIBBON_HEIGHT,
+            ),
+            Tab::Review => (
+                "ribbon-review",
+                ribbon_row_width(&REVIEW_GROUPS),
+                REVIEW_RIBBON_HEIGHT,
+            ),
+            Tab::References => (
+                "ribbon-references",
+                ribbon_row_width(&REFERENCES_GROUPS),
+                REFERENCES_RIBBON_HEIGHT,
+            ),
+            Tab::Collaboration => (
+                "ribbon-collaboration",
+                ribbon_row_width(&COLLABORATION_GROUPS),
+                COLLABORATION_RIBBON_HEIGHT,
+            ),
+            Tab::Security => (
+                "ribbon-security",
+                ribbon_row_width(&SECURITY_GROUPS),
+                SECURITY_RIBBON_HEIGHT,
+            ),
         };
         egui::TopBottomPanel::top("ribbon")
             .exact_height(content_height + 2.0 * RIBBON_MARGIN_Y)
@@ -2534,7 +3546,7 @@ impl RustWordApp {
                 egui::Frame::new()
                     .fill(Color32::from_rgb(248, 250, 253))
                     .inner_margin(egui::Margin::symmetric(14, RIBBON_MARGIN_Y as i8))
-                    .stroke(Stroke::new(1.0_f32, Color32::from_gray(225))),
+                    .stroke(Stroke::NONE),
             )
             .show(ctx, |ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(RIBBON_GAP, 4.0);
@@ -2553,6 +3565,7 @@ impl RustWordApp {
                                 Tab::Review => self.review_ribbon(ui),
                                 Tab::References => self.references_ribbon(ui),
                                 Tab::Collaboration => self.collaboration_ribbon(ui),
+                                Tab::Security => self.security_ribbon(ui),
                             }
                         });
                     });
@@ -2562,10 +3575,17 @@ impl RustWordApp {
     fn home_ribbon(&mut self, ui: &mut egui::Ui) {
         let cell_format = self.current_cell_format();
         let in_table_cell = self.active_table_cell().is_some();
-        let cell_text = self.active_table_cell().and_then(|(position, row, column)| {
-            let InlineElement::Table { cells, .. } = self.document.inline_element_at(position)? else { return None };
-            cells.get(row)?.get(column).cloned()
-        }).unwrap_or_default();
+        let cell_text = self
+            .active_table_cell()
+            .and_then(|(position, row, column)| {
+                let InlineElement::Table { cells, .. } =
+                    self.document.inline_element_at(position)?
+                else {
+                    return None;
+                };
+                cells.get(row)?.get(column).cloned()
+            })
+            .unwrap_or_default();
         ribbon_group(ui, "Clipboard", HOME_GROUPS[0], HOME_RIBBON_HEIGHT, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
@@ -2575,7 +3595,9 @@ impl RustWordApp {
                 {
                     match arboard::Clipboard::new().and_then(|mut clipboard| clipboard.get_text()) {
                         Ok(text) => {
-                            if !self.replace_selected_table_cell_text(text.clone()) { self.insert(text); }
+                            if !self.replace_selected_table_cell_text(text.clone()) {
+                                self.insert(text);
+                            }
                         }
                         Err(_) => self.set_notice("The clipboard does not contain text", true),
                     }
@@ -2628,92 +3650,102 @@ impl RustWordApp {
             });
         });
         ribbon_divider(ui);
-        ribbon_group(ui, "Cursor / Navigation", HOME_GROUPS[1], HOME_RIBBON_HEIGHT, |ui| {
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 8.0;
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    if ribbon_pill(
-                        ui,
-                        Some(RIcon::ArrowUp),
-                        None,
-                        "Up",
-                        false,
-                        true,
-                        66.0,
-                        false,
-                    )
-                    .on_hover_text("Move cursor up")
-                    .clicked()
-                    {
-                        if !self.move_table_cell_cursor(editor::CursorMove::Up, ui.ctx()) {
-                            self.cursor_move = Some(editor::CursorMove::Up);
+        ribbon_group(
+            ui,
+            "Cursor / Navigation",
+            HOME_GROUPS[1],
+            HOME_RIBBON_HEIGHT,
+            |ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 8.0;
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if ribbon_pill(
+                            ui,
+                            Some(RIcon::ArrowUp),
+                            None,
+                            "Up",
+                            false,
+                            true,
+                            66.0,
+                            false,
+                        )
+                        .on_hover_text("Move cursor up")
+                        .clicked()
+                        {
+                            if !self.move_table_cell_cursor(editor::CursorMove::Up, ui.ctx()) {
+                                self.cursor_move = Some(editor::CursorMove::Up);
+                            }
                         }
-                    }
-                    if ribbon_pill(
-                        ui,
-                        Some(RIcon::ArrowDown),
-                        None,
-                        "Down",
-                        false,
-                        true,
-                        66.0,
-                        false,
-                    )
-                    .on_hover_text("Move cursor down")
-                    .clicked()
-                    {
-                        if !self.move_table_cell_cursor(editor::CursorMove::Down, ui.ctx()) {
-                            self.cursor_move = Some(editor::CursorMove::Down);
+                        if ribbon_pill(
+                            ui,
+                            Some(RIcon::ArrowDown),
+                            None,
+                            "Down",
+                            false,
+                            true,
+                            66.0,
+                            false,
+                        )
+                        .on_hover_text("Move cursor down")
+                        .clicked()
+                        {
+                            if !self.move_table_cell_cursor(editor::CursorMove::Down, ui.ctx()) {
+                                self.cursor_move = Some(editor::CursorMove::Down);
+                            }
                         }
-                    }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if ribbon_pill(
+                            ui,
+                            Some(RIcon::ArrowLeft),
+                            None,
+                            "Left",
+                            false,
+                            true,
+                            66.0,
+                            false,
+                        )
+                        .on_hover_text("Move cursor left")
+                        .clicked()
+                        {
+                            if !self.move_table_cell_cursor(editor::CursorMove::Left, ui.ctx()) {
+                                self.cursor_move = Some(editor::CursorMove::Left);
+                            }
+                        }
+                        if ribbon_pill(
+                            ui,
+                            Some(RIcon::ArrowRight),
+                            None,
+                            "Right",
+                            false,
+                            true,
+                            66.0,
+                            false,
+                        )
+                        .on_hover_text("Move cursor right")
+                        .clicked()
+                        {
+                            if !self.move_table_cell_cursor(editor::CursorMove::Right, ui.ctx()) {
+                                self.cursor_move = Some(editor::CursorMove::Right);
+                            }
+                        }
+                    });
                 });
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    if ribbon_pill(
-                        ui,
-                        Some(RIcon::ArrowLeft),
-                        None,
-                        "Left",
-                        false,
-                        true,
-                        66.0,
-                        false,
-                    )
-                    .on_hover_text("Move cursor left")
-                    .clicked()
-                    {
-                        if !self.move_table_cell_cursor(editor::CursorMove::Left, ui.ctx()) {
-                            self.cursor_move = Some(editor::CursorMove::Left);
-                        }
-                    }
-                    if ribbon_pill(
-                        ui,
-                        Some(RIcon::ArrowRight),
-                        None,
-                        "Right",
-                        false,
-                        true,
-                        66.0,
-                        false,
-                    )
-                    .on_hover_text("Move cursor right")
-                    .clicked()
-                    {
-                        if !self.move_table_cell_cursor(editor::CursorMove::Right, ui.ctx()) {
-                            self.cursor_move = Some(editor::CursorMove::Right);
-                        }
-                    }
-                });
-            });
-        });
+            },
+        );
         ribbon_divider(ui);
         ribbon_group(ui, "Font", HOME_GROUPS[2], HOME_RIBBON_HEIGHT, |ui| {
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 5.0;
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    let mut font = if in_table_cell { cell_format.font } else { self.typing_style.font };
+                    let mut font = if in_table_cell {
+                        cell_format.font
+                    } else {
+                        self.typing_style.font
+                    };
                     ribbon_select(ui, "font-family", font.name(), 132.0, |ui| {
                         for candidate in FontFamily::ALL {
                             if ui
@@ -2724,11 +3756,19 @@ impl RustWordApp {
                             }
                         }
                     });
-                    let mut size = if in_table_cell { cell_format.font_size } else { self.typing_style.size };
+                    let mut size = if in_table_cell {
+                        cell_format.font_size
+                    } else {
+                        self.typing_style.size
+                    };
                     ribbon_select(ui, "font-size", &format!("{}", size as i32), 54.0, |ui| {
                         for candidate in FONT_SIZES {
                             if ui
-                                .selectable_value(&mut size, candidate, format!("{}", candidate as i32))
+                                .selectable_value(
+                                    &mut size,
+                                    candidate,
+                                    format!("{}", candidate as i32),
+                                )
                                 .changed()
                             {
                                 self.format_text_or_table_cell(|style| style.size = size);
@@ -2765,40 +3805,91 @@ impl RustWordApp {
                 });
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    if ribbon_letter(ui, "B", RibbonLetter::Bold, if in_table_cell { cell_format.bold } else { self.typing_style.bold })
-                        .on_hover_text("Bold (Ctrl+B)")
-                        .clicked()
+                    if ribbon_letter(
+                        ui,
+                        "B",
+                        RibbonLetter::Bold,
+                        if in_table_cell {
+                            cell_format.bold
+                        } else {
+                            self.typing_style.bold
+                        },
+                    )
+                    .on_hover_text("Bold (Ctrl+B)")
+                    .clicked()
                     {
-                        let value = !(if in_table_cell { cell_format.bold } else { self.typing_style.bold });
+                        let value = !(if in_table_cell {
+                            cell_format.bold
+                        } else {
+                            self.typing_style.bold
+                        });
                         self.format_text_or_table_cell(|style| style.bold = value);
                     }
-                    if ribbon_letter(ui, "I", RibbonLetter::Italic, if in_table_cell { cell_format.italic } else { self.typing_style.italic })
-                        .on_hover_text("Italic (Ctrl+I)")
-                        .clicked()
+                    if ribbon_letter(
+                        ui,
+                        "I",
+                        RibbonLetter::Italic,
+                        if in_table_cell {
+                            cell_format.italic
+                        } else {
+                            self.typing_style.italic
+                        },
+                    )
+                    .on_hover_text("Italic (Ctrl+I)")
+                    .clicked()
                     {
-                        let value = !(if in_table_cell { cell_format.italic } else { self.typing_style.italic });
+                        let value = !(if in_table_cell {
+                            cell_format.italic
+                        } else {
+                            self.typing_style.italic
+                        });
                         self.format_text_or_table_cell(|style| style.italic = value);
                     }
-                    if ribbon_letter(ui, "U", RibbonLetter::Underline, if in_table_cell { cell_format.underline } else { self.typing_style.underline })
-                        .on_hover_text("Underline (Ctrl+U)")
-                        .clicked()
+                    if ribbon_letter(
+                        ui,
+                        "U",
+                        RibbonLetter::Underline,
+                        if in_table_cell {
+                            cell_format.underline
+                        } else {
+                            self.typing_style.underline
+                        },
+                    )
+                    .on_hover_text("Underline (Ctrl+U)")
+                    .clicked()
                     {
-                        let value = !(if in_table_cell { cell_format.underline } else { self.typing_style.underline });
+                        let value = !(if in_table_cell {
+                            cell_format.underline
+                        } else {
+                            self.typing_style.underline
+                        });
                         self.format_text_or_table_cell(|style| style.underline = value);
                     }
                     if ribbon_letter(
                         ui,
                         "S",
                         RibbonLetter::Strike,
-                        if in_table_cell { cell_format.strikethrough } else { self.typing_style.strikethrough },
+                        if in_table_cell {
+                            cell_format.strikethrough
+                        } else {
+                            self.typing_style.strikethrough
+                        },
                     )
                     .on_hover_text("Strikethrough")
                     .clicked()
                     {
-                        let value = !(if in_table_cell { cell_format.strikethrough } else { self.typing_style.strikethrough });
+                        let value = !(if in_table_cell {
+                            cell_format.strikethrough
+                        } else {
+                            self.typing_style.strikethrough
+                        });
                         self.format_text_or_table_cell(|style| style.strikethrough = value);
                     }
-                    let text_rgb = if in_table_cell { cell_format.text_color.unwrap_or(self.typing_style.color) } else { self.typing_style.color };
+                    let text_rgb = if in_table_cell {
+                        cell_format.text_color.unwrap_or(self.typing_style.color)
+                    } else {
+                        self.typing_style.color
+                    };
                     let color = Color32::from_rgb(text_rgb[0], text_rgb[1], text_rgb[2]);
                     ribbon_color_menu(ui, "text-color", "A", color, 46.0, |ui| {
                         let picked = ribbon_palette_grid(
@@ -2829,7 +3920,12 @@ impl RustWordApp {
                             }
                         });
                     });
-                    let highlight = (if in_table_cell { cell_format.highlight } else { self.typing_style.highlight }).unwrap_or([255, 235, 120]);
+                    let highlight = (if in_table_cell {
+                        cell_format.highlight
+                    } else {
+                        self.typing_style.highlight
+                    })
+                    .unwrap_or([255, 235, 120]);
                     let highlight_color =
                         Color32::from_rgb(highlight[0], highlight[1], highlight[2]);
                     ribbon_color_menu(ui, "highlight-color", "HL", highlight_color, 52.0, |ui| {
@@ -2857,8 +3953,7 @@ impl RustWordApp {
                             let mut custom = highlight_color;
                             if ui.color_edit_button_srgba(&mut custom).changed() {
                                 self.format_text_or_table_cell(|style| {
-                                    style.highlight =
-                                        Some([custom.r(), custom.g(), custom.b()]);
+                                    style.highlight = Some([custom.r(), custom.g(), custom.b()]);
                                 });
                             }
                         });
@@ -2926,7 +4021,9 @@ impl RustWordApp {
                                     Align::Right => TableCellAlignment::Right,
                                     _ => TableCellAlignment::Left,
                                 };
-                                self.update_selected_cell_format(|cell| cell.alignment = cell_alignment);
+                                self.update_selected_cell_format(|cell| {
+                                    cell.alignment = cell_alignment
+                                });
                             } else {
                                 self.format_paragraphs(|p| p.align = align);
                             }
@@ -2937,7 +4034,11 @@ impl RustWordApp {
                         None,
                         None,
                         "• List",
-                        if in_table_cell { cell_text.starts_with("• ") } else { paragraph.list == ListStyle::Bullet },
+                        if in_table_cell {
+                            cell_text.starts_with("• ")
+                        } else {
+                            paragraph.list == ListStyle::Bullet
+                        },
                         true,
                         0.0,
                         false,
@@ -2961,7 +4062,11 @@ impl RustWordApp {
                         None,
                         None,
                         "1. List",
-                        if in_table_cell { cell_text.starts_with("1. ") } else { paragraph.list == ListStyle::Numbered },
+                        if in_table_cell {
+                            cell_text.starts_with("1. ")
+                        } else {
+                            paragraph.list == ListStyle::Numbered
+                        },
                         true,
                         0.0,
                         false,
@@ -2989,7 +4094,11 @@ impl RustWordApp {
                         None,
                         "",
                         false,
-                        if in_table_cell { cell_format.indent > 0 } else { paragraph.indent > 0 },
+                        if in_table_cell {
+                            cell_format.indent > 0
+                        } else {
+                            paragraph.indent > 0
+                        },
                         28.0,
                         false,
                     )
@@ -2997,7 +4106,9 @@ impl RustWordApp {
                     .clicked()
                     {
                         if in_table_cell {
-                            self.update_selected_cell_format(|cell| cell.indent = cell.indent.saturating_sub(1));
+                            self.update_selected_cell_format(|cell| {
+                                cell.indent = cell.indent.saturating_sub(1)
+                            });
                         } else {
                             self.format_paragraphs(|p| p.indent = p.indent.saturating_sub(1));
                         }
@@ -3008,7 +4119,11 @@ impl RustWordApp {
                         None,
                         "",
                         false,
-                        if in_table_cell { cell_format.indent < 8 } else { paragraph.indent < 8 },
+                        if in_table_cell {
+                            cell_format.indent < 8
+                        } else {
+                            paragraph.indent < 8
+                        },
                         28.0,
                         false,
                     )
@@ -3016,28 +4131,47 @@ impl RustWordApp {
                     .clicked()
                     {
                         if in_table_cell {
-                            self.update_selected_cell_format(|cell| cell.indent = (cell.indent + 1).min(8));
+                            self.update_selected_cell_format(|cell| {
+                                cell.indent = (cell.indent + 1).min(8)
+                            });
                         } else {
                             self.format_paragraphs(|p| p.indent = (p.indent + 1).min(8));
                         }
                     }
                     ribbon_label(ui, "Line:");
                     ui.add_space(2.0);
-                    let mut spacing = if in_table_cell { cell_format.line_spacing } else { paragraph.line_spacing };
+                    let mut spacing = if in_table_cell {
+                        cell_format.line_spacing
+                    } else {
+                        paragraph.line_spacing
+                    };
                     ribbon_select(ui, "line-spacing", &format!("{spacing:.2}"), 64.0, |ui| {
                         for candidate in [1.0, 1.15, 1.25, 1.5, 2.0] {
                             if ui
-                                .selectable_value(&mut spacing, candidate, format!("{candidate:.2}"))
+                                .selectable_value(
+                                    &mut spacing,
+                                    candidate,
+                                    format!("{candidate:.2}"),
+                                )
                                 .changed()
                             {
-                                if in_table_cell { self.update_selected_cell_format(|cell| cell.line_spacing = spacing); }
-                                else { self.format_paragraphs(|p| p.line_spacing = spacing); }
+                                if in_table_cell {
+                                    self.update_selected_cell_format(|cell| {
+                                        cell.line_spacing = spacing
+                                    });
+                                } else {
+                                    self.format_paragraphs(|p| p.line_spacing = spacing);
+                                }
                             }
                         }
                     });
                     ribbon_label(ui, "Before");
                     ui.add_space(2.0);
-                    let mut space_before = if in_table_cell { cell_format.space_before } else { paragraph.space_before };
+                    let mut space_before = if in_table_cell {
+                        cell_format.space_before
+                    } else {
+                        paragraph.space_before
+                    };
                     ribbon_select(
                         ui,
                         "paragraph-space-before",
@@ -3053,15 +4187,24 @@ impl RustWordApp {
                                     )
                                     .changed()
                                 {
-                                    if in_table_cell { self.update_selected_cell_format(|cell| cell.space_before = space_before); }
-                                    else { self.format_paragraphs(|p| p.space_before = space_before); }
+                                    if in_table_cell {
+                                        self.update_selected_cell_format(|cell| {
+                                            cell.space_before = space_before
+                                        });
+                                    } else {
+                                        self.format_paragraphs(|p| p.space_before = space_before);
+                                    }
                                 }
                             }
                         },
                     );
                     ribbon_label(ui, "After");
                     ui.add_space(2.0);
-                    let mut space_after = if in_table_cell { cell_format.space_after } else { paragraph.space_after };
+                    let mut space_after = if in_table_cell {
+                        cell_format.space_after
+                    } else {
+                        paragraph.space_after
+                    };
                     ribbon_select(
                         ui,
                         "paragraph-space-after",
@@ -3077,8 +4220,13 @@ impl RustWordApp {
                                     )
                                     .changed()
                                 {
-                                    if in_table_cell { self.update_selected_cell_format(|cell| cell.space_after = space_after); }
-                                    else { self.format_paragraphs(|p| p.space_after = space_after); }
+                                    if in_table_cell {
+                                        self.update_selected_cell_format(|cell| {
+                                            cell.space_after = space_after
+                                        });
+                                    } else {
+                                        self.format_paragraphs(|p| p.space_after = space_after);
+                                    }
                                 }
                             }
                         },
@@ -3093,7 +4241,9 @@ impl RustWordApp {
     }
 
     fn step_font_size(&mut self, direction: i32) {
-        let current = self.active_cell_format().map_or(self.typing_style.size, |cell| cell.font_size);
+        let current = self
+            .active_cell_format()
+            .map_or(self.typing_style.size, |cell| cell.font_size);
         let next = if direction > 0 {
             FONT_SIZES
                 .iter()
@@ -3117,15 +4267,33 @@ impl RustWordApp {
         ribbon_group(ui, "Header & Footer", INSERT_GROUPS[0], H, |ui| {
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 5.0;
-                if ribbon_pill(ui, Some(RIcon::Header), None, "Header", false, true, 0.0, false)
-                    .on_hover_text("Edit the page header")
-                    .clicked()
+                if ribbon_pill(
+                    ui,
+                    Some(RIcon::Header),
+                    None,
+                    "Header",
+                    false,
+                    true,
+                    0.0,
+                    false,
+                )
+                .on_hover_text("Edit the page header")
+                .clicked()
                 {
                     self.edit_page_text(PageTextTarget::Header);
                 }
-                if ribbon_pill(ui, Some(RIcon::Footer), None, "Footer", false, true, 0.0, false)
-                    .on_hover_text("Edit the page footer")
-                    .clicked()
+                if ribbon_pill(
+                    ui,
+                    Some(RIcon::Footer),
+                    None,
+                    "Footer",
+                    false,
+                    true,
+                    0.0,
+                    false,
+                )
+                .on_hover_text("Edit the page footer")
+                .clicked()
                 {
                     self.edit_page_text(PageTextTarget::Footer);
                 }
@@ -3156,15 +4324,33 @@ impl RustWordApp {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 5.0;
-                    if ribbon_pill(ui, Some(RIcon::Image), None, "Image", false, true, 0.0, false)
-                        .on_hover_text("Insert an image from your computer")
-                        .clicked()
+                    if ribbon_pill(
+                        ui,
+                        Some(RIcon::Image),
+                        None,
+                        "Image",
+                        false,
+                        true,
+                        0.0,
+                        false,
+                    )
+                    .on_hover_text("Insert an image from your computer")
+                    .clicked()
                     {
                         self.insert_image();
                     }
-                    if ribbon_pill(ui, Some(RIcon::Chart), None, "Chart", false, true, 0.0, false)
-                        .on_hover_text("Create a bar chart from your data")
-                        .clicked()
+                    if ribbon_pill(
+                        ui,
+                        Some(RIcon::Chart),
+                        None,
+                        "Chart",
+                        false,
+                        true,
+                        0.0,
+                        false,
+                    )
+                    .on_hover_text("Create a bar chart from your data")
+                    .clicked()
                     {
                         self.open_insert_dialog(InsertDialog::Chart);
                     }
@@ -3177,15 +4363,33 @@ impl RustWordApp {
                 });
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 5.0;
-                    if ribbon_pill(ui, Some(RIcon::Shapes), None, "Shapes", false, true, 0.0, false)
-                        .on_hover_text("Insert a shape")
-                        .clicked()
+                    if ribbon_pill(
+                        ui,
+                        Some(RIcon::Shapes),
+                        None,
+                        "Shapes",
+                        false,
+                        true,
+                        0.0,
+                        false,
+                    )
+                    .on_hover_text("Insert a shape")
+                    .clicked()
                     {
                         self.open_insert_dialog(InsertDialog::Shape);
                     }
-                    if ribbon_pill(ui, Some(RIcon::SmartArt), None, "SmartArt", false, true, 0.0, false)
-                        .on_hover_text("Create a process diagram with your own steps")
-                        .clicked()
+                    if ribbon_pill(
+                        ui,
+                        Some(RIcon::SmartArt),
+                        None,
+                        "SmartArt",
+                        false,
+                        true,
+                        0.0,
+                        false,
+                    )
+                    .on_hover_text("Create a process diagram with your own steps")
+                    .clicked()
                     {
                         self.open_insert_dialog(InsertDialog::SmartArt);
                     }
@@ -3194,18 +4398,36 @@ impl RustWordApp {
         });
         ribbon_divider(ui);
         ribbon_group(ui, "Links", INSERT_GROUPS[3], H, |ui| {
-            if ribbon_pill(ui, Some(RIcon::Link), None, "Hyperlink", false, true, 0.0, false)
-                .on_hover_text("Link selected text or insert linked text")
-                .clicked()
+            if ribbon_pill(
+                ui,
+                Some(RIcon::Link),
+                None,
+                "Hyperlink",
+                false,
+                true,
+                0.0,
+                false,
+            )
+            .on_hover_text("Link selected text or insert linked text")
+            .clicked()
             {
                 self.open_insert_dialog(InsertDialog::Hyperlink);
             }
         });
         ribbon_divider(ui);
         ribbon_group(ui, "Text", INSERT_GROUPS[4], H, |ui| {
-            if ribbon_pill(ui, Some(RIcon::TextBox), None, "Text box", false, true, 0.0, false)
-                .on_hover_text("Insert a bordered text box")
-                .clicked()
+            if ribbon_pill(
+                ui,
+                Some(RIcon::TextBox),
+                None,
+                "Text box",
+                false,
+                true,
+                0.0,
+                false,
+            )
+            .on_hover_text("Insert a bordered text box")
+            .clicked()
             {
                 self.open_insert_dialog(InsertDialog::TextBox);
             }
@@ -3298,9 +4520,18 @@ impl RustWordApp {
                     {
                         self.insert("•".to_string());
                     }
-                    if ribbon_pill(ui, None, None, "Non-breaking space", false, true, COL_C, false)
-                        .on_hover_text("Insert a space that does not break across lines")
-                        .clicked()
+                    if ribbon_pill(
+                        ui,
+                        None,
+                        None,
+                        "Non-breaking space",
+                        false,
+                        true,
+                        COL_C,
+                        false,
+                    )
+                    .on_hover_text("Insert a space that does not break across lines")
+                    .clicked()
                     {
                         self.insert("\u{00a0}".to_string());
                     }
@@ -3494,15 +4725,24 @@ impl RustWordApp {
         const H: f32 = REVIEW_RIBBON_HEIGHT;
         ribbon_group(ui, "Find", REVIEW_GROUPS[0], H, |ui| {
             ui.vertical(|ui| {
-                if ui.button("Find and replace…").clicked() { self.show_find_replace = true; }
-                if ui.button("Add comment…").clicked() { self.begin_comment(); }
-                if ui.button("Comments").clicked() { self.show_comments = true; }
+                if ui.button("Find and replace…").clicked() {
+                    self.show_find_replace = true;
+                }
+                if ui.button("Add comment…").clicked() {
+                    self.begin_comment();
+                }
+                if ui.button("Comments").clicked() {
+                    self.show_comments = true;
+                }
             });
         });
         ribbon_divider(ui);
         ribbon_group(ui, "Changes", REVIEW_GROUPS[1], H, |ui| {
             ui.vertical(|ui| {
-                if ui.selectable_label(self.document.track_changes, "Track changes").clicked() {
+                if ui
+                    .selectable_label(self.document.track_changes, "Track changes")
+                    .clicked()
+                {
                     let before = self.snapshot();
                     self.document.track_changes = !self.document.track_changes;
                     self.undo.push(before);
@@ -3510,14 +4750,20 @@ impl RustWordApp {
                     self.refresh_dirty();
                 }
                 ui.horizontal(|ui| {
-                    if ui.button("Accept all").clicked() { self.accept_changes(); }
-                    if ui.button("Reject all").clicked() { self.reject_changes(); }
+                    if ui.button("Accept all").clicked() {
+                        self.accept_changes();
+                    }
+                    if ui.button("Reject all").clicked() {
+                        self.reject_changes();
+                    }
                 });
             });
         });
         ribbon_divider(ui);
         ribbon_group(ui, "Compare", REVIEW_GROUPS[2], H, |ui| {
-            if ui.button("Compare documents…").clicked() { self.choose_compare_document(); }
+            if ui.button("Compare documents…").clicked() {
+                self.choose_compare_document();
+            }
         });
     }
 
@@ -3533,35 +4779,53 @@ impl RustWordApp {
                         }
                     }
                 });
-                if ui.button("Insert table of contents").clicked() { self.insert_table_of_contents(); }
+                if ui.button("Insert table of contents").clicked() {
+                    self.insert_table_of_contents();
+                }
             });
         });
         ribbon_divider(ui);
         ribbon_group(ui, "Notes", REFERENCES_GROUPS[1], H, |ui| {
             ui.vertical(|ui| {
-                if ui.button("Insert footnote...").clicked() { self.open_reference_dialog(ReferenceDialog::Footnote); }
-                if ui.button("Insert endnote...").clicked() { self.open_reference_dialog(ReferenceDialog::Endnote); }
+                if ui.button("Insert footnote...").clicked() {
+                    self.open_reference_dialog(ReferenceDialog::Footnote);
+                }
+                if ui.button("Insert endnote...").clicked() {
+                    self.open_reference_dialog(ReferenceDialog::Endnote);
+                }
             });
         });
         ribbon_divider(ui);
         ribbon_group(ui, "Citations", REFERENCES_GROUPS[2], H, |ui| {
             ui.vertical(|ui| {
-                if ui.button("Insert citation...").clicked() { self.open_reference_dialog(ReferenceDialog::Citation); }
-                if ui.button("Bibliography").clicked() { self.insert_bibliography(); }
+                if ui.button("Insert citation...").clicked() {
+                    self.open_reference_dialog(ReferenceDialog::Citation);
+                }
+                if ui.button("Bibliography").clicked() {
+                    self.insert_bibliography();
+                }
             });
         });
         ribbon_divider(ui);
         ribbon_group(ui, "Captions", REFERENCES_GROUPS[3], H, |ui| {
             ui.vertical(|ui| {
-                if ui.button("Figure caption...").clicked() { self.open_reference_dialog(ReferenceDialog::FigureCaption); }
-                if ui.button("Table caption...").clicked() { self.open_reference_dialog(ReferenceDialog::TableCaption); }
+                if ui.button("Figure caption...").clicked() {
+                    self.open_reference_dialog(ReferenceDialog::FigureCaption);
+                }
+                if ui.button("Table caption...").clicked() {
+                    self.open_reference_dialog(ReferenceDialog::TableCaption);
+                }
             });
         });
         ribbon_divider(ui);
         ribbon_group(ui, "Index", REFERENCES_GROUPS[4], H, |ui| {
             ui.vertical(|ui| {
-                if ui.button("Mark entry").clicked() { self.mark_index_entry(); }
-                if ui.button("Insert index").clicked() { self.insert_index(); }
+                if ui.button("Mark entry").clicked() {
+                    self.mark_index_entry();
+                }
+                if ui.button("Insert index").clicked() {
+                    self.insert_index();
+                }
             });
         });
     }
@@ -3571,20 +4835,44 @@ impl RustWordApp {
         ribbon_group(ui, "Share document", COLLABORATION_GROUPS[0], H, |ui| {
             ui.horizontal(|ui| {
                 ui.label("Port");
-                ui.add(egui::DragValue::new(&mut self.collaboration_port).range(1024..=65535).speed(1));
-                if ui.button("Host").on_hover_text("Start hosting this document on your local network").clicked() { self.start_collaboration_host(); }
+                ui.add(
+                    egui::DragValue::new(&mut self.collaboration_port)
+                        .range(1024..=65535)
+                        .speed(1),
+                );
+                if ui
+                    .button("Host")
+                    .on_hover_text("Start hosting this document on your local network")
+                    .clicked()
+                {
+                    self.start_collaboration_host();
+                }
             });
             ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut self.collaboration_address).desired_width(145.0).hint_text("192.168.1.20:47831"));
-                if ui.button("Join").on_hover_text("Join with a collaborator's LAN address and port").clicked() { self.join_collaboration(); }
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.collaboration_address)
+                        .desired_width(145.0)
+                        .hint_text("192.168.1.20:47831"),
+                );
+                if ui
+                    .button("Join")
+                    .on_hover_text("Join with a collaborator's LAN address and port")
+                    .clicked()
+                {
+                    self.join_collaboration();
+                }
             });
         });
         ribbon_divider(ui);
         ribbon_group(ui, "Live session", COLLABORATION_GROUPS[1], H, |ui| {
             ui.vertical(|ui| {
                 if let Some(session) = &self.collaboration {
-                    ui.label(if session.connected() { "Connected · syncing document" } else { "Waiting for a collaborator…" });
-                    ui.label(session.description()).on_hover_text("LAN sharing is active. If both editors change together, the last update received wins.");
+                    ui.label(if session.connected() {
+                        "Connected · syncing document"
+                    } else {
+                        "Waiting for a collaborator…"
+                    })
+                    .on_hover_text(session.description());
                     if ui.button("Disconnect").clicked() {
                         self.collaboration = None;
                         self.collaboration_last_sent = None;
@@ -3592,44 +4880,164 @@ impl RustWordApp {
                 } else {
                     ui.label("No active session");
                 }
-                ui.label(RichText::new("Local network session").weak());
             });
         });
         ribbon_divider(ui);
-        ribbon_group(ui, "Comments and changes", COLLABORATION_GROUPS[2], H, |ui| {
+        ribbon_group(ui, "Browser guest", COLLABORATION_GROUPS[2], H, |ui| {
+            let can_copy = self
+                .collaboration
+                .as_ref()
+                .is_some_and(|session| session.browser_token().is_some());
             ui.horizontal(|ui| {
-                if ui.selectable_label(self.document.track_changes, "Track modifications").clicked() {
-                    let before = self.snapshot();
-                    self.document.track_changes = !self.document.track_changes;
-                    self.undo.push(before);
-                    self.redo.clear();
-                    self.refresh_dirty();
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.collaboration_public_address)
+                        .desired_width(145.0)
+                        .hint_text("Public host[:port]"),
+                )
+                .on_hover_text("Leave empty for a local network link. For internet guests, enter a public host and forward this port, or use an HTTPS reverse proxy.");
+                if ui.add_enabled(can_copy, Button::new("Copy link")).clicked() {
+                    if let Some(link) = self.browser_share_link() {
+                        ui.ctx().copy_text(link);
+                        self.set_notice("Browser sharing link copied. Anyone with it can edit the text.", false);
+                    }
                 }
             });
-            ui.horizontal(|ui| {
-                if ui.button("Comment…").clicked() { self.begin_comment(); }
-                if ui.button("Suggestion…").clicked() { self.begin_suggestion(); }
-            });
         });
         ribbon_divider(ui);
-        ribbon_group(ui, "Version history", COLLABORATION_GROUPS[3], H, |ui| {
+        ribbon_group(
+            ui,
+            "Comments and changes",
+            COLLABORATION_GROUPS[3],
+            H,
+            |ui| {
+                ui.horizontal(|ui| {
+                    if ui
+                        .selectable_label(self.document.track_changes, "Track modifications")
+                        .clicked()
+                    {
+                        let before = self.snapshot();
+                        self.document.track_changes = !self.document.track_changes;
+                        self.undo.push(before);
+                        self.redo.clear();
+                        self.refresh_dirty();
+                    }
+                });
+                ui.horizontal(|ui| {
+                    if ui.button("Comment…").clicked() {
+                        self.begin_comment();
+                    }
+                    if ui.button("Suggestion…").clicked() {
+                        self.begin_suggestion();
+                    }
+                });
+            },
+        );
+        ribbon_divider(ui);
+        ribbon_group(ui, "Version history", COLLABORATION_GROUPS[4], H, |ui| {
             ui.horizontal(|ui| {
                 if ui.button("Save version").clicked() {
                     self.save_version(format!("Version {}", self.document.versions.len() + 1));
                 }
-                if ui.button("History").clicked() { self.show_version_history = true; }
+                if ui.button("History").clicked() {
+                    self.show_version_history = true;
+                }
             });
             ui.label(format!("{} saved version(s)", self.document.versions.len()));
         });
     }
 
+    fn security_ribbon(&mut self, ui: &mut egui::Ui) {
+        const H: f32 = SECURITY_RIBBON_HEIGHT;
+        ribbon_group(ui, "File protection", SECURITY_GROUPS[0], H, |ui| {
+            ui.horizontal(|ui| {
+                if ui.button("Password protect…").clicked() {
+                    self.open_security_dialog(SecurityDialog::ProtectFile);
+                }
+                if self.protected_password.is_some() && ui.button("Remove password").clicked() {
+                    self.protected_password = None;
+                    self.record_history();
+                    self.document.edit_password = None;
+                    self.editing_unlocked = true;
+                    self.refresh_dirty();
+                    self.set_notice(
+                        "Password and editing lock will be removed on the next save.",
+                        false,
+                    );
+                }
+            });
+            ui.label(if self.protected_password.is_some() {
+                "Encrypted .rwd document"
+            } else {
+                "Native .rwd files"
+            });
+        });
+        ribbon_divider(ui);
+        ribbon_group(ui, "Editing access", SECURITY_GROUPS[1], H, |ui| {
+            ui.horizontal(|ui| {
+                let mut read_only = self.document.read_only;
+                if ui.checkbox(&mut read_only, "Read-only").changed() {
+                    self.record_history();
+                    self.document.read_only = read_only;
+                    if !read_only && self.document.edit_password.is_none() {
+                        self.editing_unlocked = true;
+                    }
+                    self.refresh_dirty();
+                }
+                if self.document.edit_password.is_some() {
+                    if self.editing_unlocked {
+                        if ui.button("Lock editing").clicked() {
+                            self.editing_unlocked = false;
+                        }
+                    } else if ui.button("Unlock editing…").clicked() {
+                        self.open_security_dialog(SecurityDialog::UnlockEditing);
+                    }
+                    if ui.button("Remove restriction").clicked() {
+                        self.open_security_dialog(SecurityDialog::UnlockEditing);
+                        self.remove_edit_restriction_after_unlock = true;
+                    }
+                } else if ui.button("Restrict editing…").clicked() {
+                    self.open_security_dialog(SecurityDialog::SetEditPassword);
+                }
+            });
+            ui.label(if self.is_edit_locked() {
+                "Editing is currently locked"
+            } else {
+                "Editing is available"
+            });
+        });
+        ribbon_divider(ui);
+        ribbon_group(ui, "Document properties", SECURITY_GROUPS[2], H, |ui| {
+            ui.horizontal(|ui| {
+                if ui.button("Edit properties…").clicked() {
+                    self.property_title = self.document.properties.title.clone();
+                    self.property_author = self.document.properties.author.clone();
+                    self.property_subject = self.document.properties.subject.clone();
+                    self.property_keywords = self.document.properties.keywords.clone();
+                    self.show_properties = true;
+                }
+                if ui.button("Remove personal info").clicked() {
+                    self.remove_personal_properties();
+                }
+            });
+            ui.label("Title, author, subject, keywords");
+        });
+    }
+
     fn mark_heading(&mut self, level: u8) {
         let (start, end) = self.selection();
-        let (start, end) = if self.has_selection() { (start, end) } else { (self.caret, self.caret) };
+        let (start, end) = if self.has_selection() {
+            (start, end)
+        } else {
+            (self.caret, self.caret)
+        };
         let paragraphs = self.document.paragraph_indices(start, end);
         self.record_history();
         let heading_level = level.clamp(1, 3);
-        let size = match heading_level { 1 => 20.0, 2 => 16.0, _ => 13.0 };
+        let size = match heading_level {
+            1 => 20.0,
+            2 => 16.0,
+            _ => 13.0,
+        };
         for paragraph in paragraphs {
             if let Some(current) = self.document.paragraphs.get_mut(paragraph) {
                 current.heading_level = Some(heading_level);
@@ -3637,10 +5045,11 @@ impl RustWordApp {
             if let Some(current) = self.document.paragraphs.get(paragraph) {
                 let paragraph_start = self.document.global_position(paragraph, 0);
                 let paragraph_end = paragraph_start + current.chars.len();
-                self.document.apply_style(paragraph_start, paragraph_end, |style| {
-                style.bold = true;
-                style.size = size;
-                });
+                self.document
+                    .apply_style(paragraph_start, paragraph_end, |style| {
+                        style.bold = true;
+                        style.size = size;
+                    });
             }
         }
         self.anchor = None;
@@ -3652,16 +5061,30 @@ impl RustWordApp {
         let mut base = 0usize;
         for (index, paragraph) in self.document.paragraphs.iter().enumerate() {
             if let Some(level) = paragraph.heading_level {
-                let title = paragraph.chars.iter().map(|item| item.ch).collect::<String>().trim().to_owned();
+                let title = paragraph
+                    .chars
+                    .iter()
+                    .map(|item| item.ch)
+                    .collect::<String>()
+                    .trim()
+                    .to_owned();
                 if !title.is_empty() {
                     let page = base / 2500 + 1;
-                    entries.push(format!("{}{}  ................................  {}", "  ".repeat(level.saturating_sub(1) as usize), title, page));
+                    entries.push(format!(
+                        "{}{}  ................................  {}",
+                        "  ".repeat(level.saturating_sub(1) as usize),
+                        title,
+                        page
+                    ));
                 }
             }
             base += paragraph.chars.len() + usize::from(index + 1 < self.document.paragraphs.len());
         }
         if entries.is_empty() {
-            self.set_notice("Mark headings with Heading 1, 2, or 3 before building the contents.", true);
+            self.set_notice(
+                "Mark headings with Heading 1, 2, or 3 before building the contents.",
+                true,
+            );
             return;
         }
         entries.insert(0, "Table of contents".to_owned());
@@ -3680,12 +5103,26 @@ impl RustWordApp {
     }
 
     fn add_academic_note(&mut self, endnote: bool, text: String) {
-        let number = self.document.academic_notes.iter().filter(|note| note.endnote == endnote).count() + 1;
+        let number = self
+            .document
+            .academic_notes
+            .iter()
+            .filter(|note| note.endnote == endnote)
+            .count()
+            + 1;
         self.insert(format!("[{}]", number));
-        self.document.academic_notes.push(AcademicNote { endnote, number, text: text.clone() });
+        self.document.academic_notes.push(AcademicNote {
+            endnote,
+            number,
+            text: text.clone(),
+        });
         let label = if endnote { "Endnotes" } else { "Footnotes" };
         let has_section = self.document.plain_text().lines().any(|line| line == label);
-        let suffix = if has_section { format!("\n{}. {}", number, text) } else { format!("\n\n{}\n{}. {}", label, number, text) };
+        let suffix = if has_section {
+            format!("\n{}. {}", number, text)
+        } else {
+            format!("\n\n{}\n{}. {}", label, number, text)
+        };
         let end = self.document.len();
         self.document.insert_text(end, &suffix, self.typing_style);
         self.refresh_dirty();
@@ -3700,8 +5137,18 @@ impl RustWordApp {
         sources.sort_by_key(|source| source.author.to_lowercase());
         let mut lines = vec!["Bibliography".to_owned()];
         lines.extend(sources.iter().map(|source| {
-            let publisher = if source.publisher.trim().is_empty() { String::new() } else { format!(" {}.", source.publisher.trim()) };
-            format!("{}. ({}). {}.{}", source.author.trim(), source.year.trim(), source.title.trim(), publisher)
+            let publisher = if source.publisher.trim().is_empty() {
+                String::new()
+            } else {
+                format!(" {}.", source.publisher.trim())
+            };
+            format!(
+                "{}. ({}). {}.{}",
+                source.author.trim(),
+                source.year.trim(),
+                source.title.trim(),
+                publisher
+            )
         }));
         self.insert(format!("{}\n\n", lines.join("\n")));
     }
@@ -3713,13 +5160,23 @@ impl RustWordApp {
         }
         let (start, end) = self.selection();
         let term = self.document.selected_text(start, end).trim().to_owned();
-        if term.is_empty() { return; }
-        if self.document.index_entries.iter().any(|entry| entry.term.eq_ignore_ascii_case(&term)) {
+        if term.is_empty() {
+            return;
+        }
+        if self
+            .document
+            .index_entries
+            .iter()
+            .any(|entry| entry.term.eq_ignore_ascii_case(&term))
+        {
             self.set_notice("That index entry is already marked.", false);
             return;
         }
         self.record_history();
-        self.document.index_entries.push(IndexEntry { term, page: start / 2500 + 1 });
+        self.document.index_entries.push(IndexEntry {
+            term,
+            page: start / 2500 + 1,
+        });
         self.refresh_dirty();
     }
 
@@ -3731,7 +5188,12 @@ impl RustWordApp {
         let mut entries = self.document.index_entries.clone();
         entries.sort_by_key(|entry| entry.term.to_lowercase());
         let mut lines = vec!["Index".to_owned()];
-        lines.extend(entries.iter().map(|entry| format!("{}  ................................  {}", entry.term, entry.page)));
+        lines.extend(entries.iter().map(|entry| {
+            format!(
+                "{}  ................................  {}",
+                entry.term, entry.page
+            )
+        }));
         self.insert(format!("{}\n\n", lines.join("\n")));
     }
 
@@ -3742,15 +5204,26 @@ impl RustWordApp {
                     self.set_notice("Enter note text first.", true);
                     return false;
                 }
-                self.add_academic_note(dialog == ReferenceDialog::Endnote, self.reference_text.trim().to_owned());
+                self.add_academic_note(
+                    dialog == ReferenceDialog::Endnote,
+                    self.reference_text.trim().to_owned(),
+                );
                 true
             }
             ReferenceDialog::Citation => {
-                if self.source_author.trim().is_empty() || self.source_title.trim().is_empty() || self.source_year.trim().is_empty() {
+                if self.source_author.trim().is_empty()
+                    || self.source_title.trim().is_empty()
+                    || self.source_year.trim().is_empty()
+                {
                     self.set_notice("Author, title, and year are required.", true);
                     return false;
                 }
-                let source = CitationSource { author: self.source_author.trim().to_owned(), title: self.source_title.trim().to_owned(), year: self.source_year.trim().to_owned(), publisher: self.source_publisher.trim().to_owned() };
+                let source = CitationSource {
+                    author: self.source_author.trim().to_owned(),
+                    title: self.source_title.trim().to_owned(),
+                    year: self.source_year.trim().to_owned(),
+                    publisher: self.source_publisher.trim().to_owned(),
+                };
                 self.insert(format!("[{}, {}]", source.author, source.year));
                 self.document.citation_sources.push(source);
                 self.refresh_dirty();
@@ -3766,10 +5239,17 @@ impl RustWordApp {
                 } else {
                     ("Figure", caption_count(&self.document, "Figure") + 1)
                 };
-                let position = self.selected_block.map_or(self.caret, |position| position + 1);
+                let position = self
+                    .selected_block
+                    .map_or(self.caret, |position| position + 1);
                 self.caret = position.min(self.document.len());
                 self.anchor = None;
-                self.insert(format!("\n{} {}: {}\n", label, count, self.reference_text.trim()));
+                self.insert(format!(
+                    "\n{} {}: {}\n",
+                    label,
+                    count,
+                    self.reference_text.trim()
+                ));
                 true
             }
         }
@@ -3779,9 +5259,18 @@ impl RustWordApp {
         ribbon_group(ui, "Zoom", VIEW_GROUPS[0], VIEW_RIBBON_HEIGHT, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                if ribbon_pill(ui, None, None, "100%", self.zoom_pct == 100, true, 52.0, false)
-                    .on_hover_text("Reset zoom to 100%")
-                    .clicked()
+                if ribbon_pill(
+                    ui,
+                    None,
+                    None,
+                    "100%",
+                    self.zoom_pct == 100,
+                    true,
+                    52.0,
+                    false,
+                )
+                .on_hover_text("Reset zoom to 100%")
+                .clicked()
                 {
                     self.zoom_pct = 100;
                 }
@@ -3817,21 +5306,48 @@ impl RustWordApp {
             {
                 self.show_ruler = !self.show_ruler;
             }
-            if ribbon_pill(ui, None, None, "Gridlines", self.show_gridlines, true, 0.0, false)
-                .on_hover_text("Show a grid on the document backdrop")
-                .clicked()
+            if ribbon_pill(
+                ui,
+                None,
+                None,
+                "Gridlines",
+                self.show_gridlines,
+                true,
+                0.0,
+                false,
+            )
+            .on_hover_text("Show a grid on the document backdrop")
+            .clicked()
             {
                 self.show_gridlines = !self.show_gridlines;
             }
-            if ribbon_pill(ui, None, None, "Dark canvas", self.dark_canvas, true, 0.0, false)
-                .on_hover_text("Use a dark backdrop behind the page")
-                .clicked()
+            if ribbon_pill(
+                ui,
+                None,
+                None,
+                "Dark canvas",
+                self.dark_canvas,
+                true,
+                0.0,
+                false,
+            )
+            .on_hover_text("Use a dark backdrop behind the page")
+            .clicked()
             {
                 self.dark_canvas = !self.dark_canvas;
             }
-            if ribbon_pill(ui, None, None, "Focus mode", self.focus_mode, true, 0.0, false)
-                .on_hover_text("Hide all chrome to focus on your document")
-                .clicked()
+            if ribbon_pill(
+                ui,
+                None,
+                None,
+                "Focus mode",
+                self.focus_mode,
+                true,
+                0.0,
+                false,
+            )
+            .on_hover_text("Hide all chrome to focus on your document")
+            .clicked()
             {
                 self.focus_mode = !self.focus_mode;
             }
@@ -3852,16 +5368,23 @@ impl RustWordApp {
             return;
         }
         egui::TopBottomPanel::top("ruler")
-            .exact_height(27.0)
-            .frame(egui::Frame::new().fill(Color32::from_rgb(236, 239, 244)))
+            .exact_height(25.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(Color32::from_rgb(236, 239, 244))
+                    .inner_margin(egui::Margin::ZERO)
+                    .stroke(Stroke::NONE),
+            )
             .show(ctx, |ui| {
                 let rect = ui.max_rect();
+                ui.painter()
+                    .rect_filled(rect, 0.0, Color32::from_rgb(236, 239, 244));
                 let (page_width_pt, _) = self.document.page_layout.dimensions_pt();
                 let page_pixels = page_width_pt * 96.0 / 72.0 * self.zoom_factor();
                 let page_width = page_pixels.min((rect.width() - 40.0).max(40.0));
                 let start = rect.center().x - page_width / 2.0;
                 let ruler = egui::Rect::from_min_size(
-                    egui::Pos2::new(start, rect.top() + 3.0),
+                    egui::Pos2::new(start, rect.top() + 2.0),
                     Vec2::new(page_width, 21.0),
                 );
                 ui.painter()
@@ -3941,9 +5464,21 @@ impl RustWordApp {
                         .selected_text(self.proofing_language.label())
                         .width(112.0)
                         .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut self.proofing_language, ProofingLanguage::EnglishUs, "English (US)");
-                            ui.selectable_value(&mut self.proofing_language, ProofingLanguage::French, "French (France)");
-                            ui.selectable_value(&mut self.proofing_language, ProofingLanguage::Arabic, "Arabic");
+                            ui.selectable_value(
+                                &mut self.proofing_language,
+                                ProofingLanguage::EnglishUs,
+                                "English (US)",
+                            );
+                            ui.selectable_value(
+                                &mut self.proofing_language,
+                                ProofingLanguage::French,
+                                "French (France)",
+                            );
+                            ui.selectable_value(
+                                &mut self.proofing_language,
+                                ProofingLanguage::Arabic,
+                                "Arabic",
+                            );
                         });
                     ui.with_layout(Layout::right_to_left(UiAlign::Center), |ui| {
                         ui.label(RichText::new(format!("{}%", self.zoom_pct)).size(11.5));
@@ -4165,22 +5700,47 @@ impl RustWordApp {
                         InsertDialog::Table => {
                             ui.horizontal(|ui| {
                                 ui.label("Table style:");
-                                ui.selectable_value(&mut self.table_style, TableStyle::Grid, "Grid");
-                                ui.selectable_value(&mut self.table_style, TableStyle::Banded, "Banded");
-                                ui.selectable_value(&mut self.table_style, TableStyle::Plain, "Plain");
-                                ui.selectable_value(&mut self.table_style, TableStyle::Accent, "Accent");
+                                ui.selectable_value(
+                                    &mut self.table_style,
+                                    TableStyle::Grid,
+                                    "Grid",
+                                );
+                                ui.selectable_value(
+                                    &mut self.table_style,
+                                    TableStyle::Banded,
+                                    "Banded",
+                                );
+                                ui.selectable_value(
+                                    &mut self.table_style,
+                                    TableStyle::Plain,
+                                    "Plain",
+                                );
+                                ui.selectable_value(
+                                    &mut self.table_style,
+                                    TableStyle::Accent,
+                                    "Accent",
+                                );
                             });
                             ui.horizontal(|ui| {
                                 ui.label("Cell width:");
-                                ui.add(Slider::new(&mut self.table_cell_width_pt, 30.0..=600.0).suffix(" pt"));
+                                ui.add(
+                                    Slider::new(&mut self.table_cell_width_pt, 30.0..=600.0)
+                                        .suffix(" pt"),
+                                );
                             });
                             ui.horizontal(|ui| {
                                 ui.label("Row height:");
-                                ui.add(Slider::new(&mut self.table_row_height_pt, 16.0..=180.0).suffix(" pt"));
+                                ui.add(
+                                    Slider::new(&mut self.table_row_height_pt, 16.0..=180.0)
+                                        .suffix(" pt"),
+                                );
                             });
                             ui.horizontal(|ui| {
                                 ui.label("Border:");
-                                ui.add(Slider::new(&mut self.table_border_width_pt, 0.0..=6.0).suffix(" pt"));
+                                ui.add(
+                                    Slider::new(&mut self.table_border_width_pt, 0.0..=6.0)
+                                        .suffix(" pt"),
+                                );
                                 ui.color_edit_button_srgba(&mut self.table_border_color);
                             });
                             let mut cells = parse_table_draft(&self.insert_draft)
@@ -4234,7 +5794,11 @@ impl RustWordApp {
                         InsertDialog::Chart => {
                             ui.horizontal(|ui| {
                                 ui.label("Chart type:");
-                                ui.selectable_value(&mut self.chart_kind, ChartKind::Column, "Column");
+                                ui.selectable_value(
+                                    &mut self.chart_kind,
+                                    ChartKind::Column,
+                                    "Column",
+                                );
                                 ui.selectable_value(&mut self.chart_kind, ChartKind::Bar, "Bar");
                                 ui.selectable_value(&mut self.chart_kind, ChartKind::Line, "Line");
                                 ui.selectable_value(&mut self.chart_kind, ChartKind::Pie, "Pie");
@@ -4250,10 +5814,12 @@ impl RustWordApp {
                                 })
                                 .collect();
                             if points.is_empty() {
-                                points = vec![("A".into(), 4.0), ("B".into(), 7.0), ("C".into(), 5.0)];
+                                points =
+                                    vec![("A".into(), 4.0), ("B".into(), 7.0), ("C".into(), 5.0)];
                             }
                             while self.chart_colors.len() < points.len() {
-                                self.chart_colors.push(chart_default_color(self.chart_colors.len()));
+                                self.chart_colors
+                                    .push(chart_default_color(self.chart_colors.len()));
                             }
                             self.chart_colors.truncate(points.len());
                             ui.label("Series color (used in the chart):");
@@ -4276,7 +5842,8 @@ impl RustWordApp {
                                         format!("Item {}", points.len() + 1)
                                     };
                                     points.push((label, 1.0));
-                                    self.chart_colors.push(chart_default_color(self.chart_colors.len()));
+                                    self.chart_colors
+                                        .push(chart_default_color(self.chart_colors.len()));
                                 }
                                 if ui.button("Remove series").clicked() && points.len() > 1 {
                                     points.pop();
@@ -4292,17 +5859,26 @@ impl RustWordApp {
                         InsertDialog::SmartArt => {
                             ui.horizontal(|ui| {
                                 ui.label("Diagram layout:");
-                                ui.selectable_value(&mut self.diagram_layout, DiagramLayout::VerticalProcess, "Vertical");
-                                ui.selectable_value(&mut self.diagram_layout, DiagramLayout::HorizontalProcess, "Horizontal");
-                                ui.selectable_value(&mut self.diagram_layout, DiagramLayout::Cycle, "Cycle");
+                                ui.selectable_value(
+                                    &mut self.diagram_layout,
+                                    DiagramLayout::VerticalProcess,
+                                    "Vertical",
+                                );
+                                ui.selectable_value(
+                                    &mut self.diagram_layout,
+                                    DiagramLayout::HorizontalProcess,
+                                    "Horizontal",
+                                );
+                                ui.selectable_value(
+                                    &mut self.diagram_layout,
+                                    DiagramLayout::Cycle,
+                                    "Cycle",
+                                );
                             });
                             ui.label("Diagram title:");
                             ui.text_edit_singleline(&mut self.insert_draft);
-                            let mut items: Vec<String> = self
-                                .insert_aux_draft
-                                .lines()
-                                .map(str::to_owned)
-                                .collect();
+                            let mut items: Vec<String> =
+                                self.insert_aux_draft.lines().map(str::to_owned).collect();
                             if items.is_empty() {
                                 items = vec!["Plan".into(), "Create".into(), "Review".into()];
                             }
@@ -4312,15 +5888,22 @@ impl RustWordApp {
                             for (index, item) in items.iter_mut().enumerate() {
                                 ui.horizontal(|ui| {
                                     ui.add(egui::TextEdit::singleline(item).desired_width(250.0));
-                                    if ui.small_button("↑").clicked() { move_up = Some(index); }
-                                    if ui.small_button("↓").clicked() { move_down = Some(index); }
-                                    if ui.small_button("−").clicked() { remove = Some(index); }
+                                    if ui.small_button("↑").clicked() {
+                                        move_up = Some(index);
+                                    }
+                                    if ui.small_button("↓").clicked() {
+                                        move_down = Some(index);
+                                    }
+                                    if ui.small_button("−").clicked() {
+                                        remove = Some(index);
+                                    }
                                 });
                             }
                             if let Some(index) = move_up.filter(|index| *index > 0) {
                                 items.swap(index, index - 1);
                             }
-                            if let Some(index) = move_down.filter(|index| *index + 1 < items.len()) {
+                            if let Some(index) = move_down.filter(|index| *index + 1 < items.len())
+                            {
                                 items.swap(index, index + 1);
                             }
                             if let Some(index) = remove.filter(|_| items.len() > 1) {
@@ -4378,16 +5961,8 @@ impl RustWordApp {
                             ui.label("Icon:");
                             ui.horizontal(|ui| {
                                 ui.selectable_value(&mut self.icon_kind, IconKind::Star, "Star");
-                                ui.selectable_value(
-                                    &mut self.icon_kind,
-                                    IconKind::Check,
-                                    "Check",
-                                );
-                                ui.selectable_value(
-                                    &mut self.icon_kind,
-                                    IconKind::Heart,
-                                    "Heart",
-                                );
+                                ui.selectable_value(&mut self.icon_kind, IconKind::Check, "Check");
+                                ui.selectable_value(&mut self.icon_kind, IconKind::Heart, "Heart");
                             });
                         }
                     }
@@ -4460,7 +6035,9 @@ impl RustWordApp {
                     });
                 });
             if apply {
-                if self.apply_reference_dialog(dialog) { self.reference_dialog = None; }
+                if self.apply_reference_dialog(dialog) {
+                    self.reference_dialog = None;
+                }
             } else if cancel || !open {
                 self.reference_dialog = None;
             }
@@ -4471,7 +6048,9 @@ impl RustWordApp {
             let mut replace = false;
             let mut replace_all = false;
             egui::Window::new("Find and replace")
-                .open(&mut open).resizable(false).collapsible(false)
+                .open(&mut open)
+                .resizable(false)
+                .collapsible(false)
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {
                     ui.set_width(360.0);
@@ -4480,18 +6059,30 @@ impl RustWordApp {
                     ui.label("Replace with:");
                     ui.text_edit_singleline(&mut self.replace_text);
                     ui.horizontal(|ui| {
-                        if ui.button("Find next").clicked() { next = true; }
-                        if ui.button("Replace").clicked() { replace = true; }
-                        if ui.button("Replace all").clicked() { replace_all = true; }
+                        if ui.button("Find next").clicked() {
+                            next = true;
+                        }
+                        if ui.button("Replace").clicked() {
+                            replace = true;
+                        }
+                        if ui.button("Replace all").clicked() {
+                            replace_all = true;
+                        }
                     });
                 });
-            if next && !self.find_next() { self.set_notice("No matching text found", false); }
-            if replace && !self.replace_current() { self.set_notice("No matching text found", false); }
+            if next && !self.find_next() {
+                self.set_notice("No matching text found", false);
+            }
+            if replace && !self.replace_current() {
+                self.set_notice("No matching text found", false);
+            }
             if replace_all {
                 let count = self.replace_all();
                 self.set_notice(format!("Replaced {count} occurrence(s)"), false);
             }
-            if !open { self.show_find_replace = false; }
+            if !open {
+                self.show_find_replace = false;
+            }
         }
         if self.show_comments {
             let mut open = true;
@@ -4500,24 +6091,56 @@ impl RustWordApp {
             let mut resolve = None;
             let mut jump = None;
             egui::Window::new("Comments")
-                .open(&mut open).resizable(true).default_width(420.0)
+                .open(&mut open)
+                .resizable(true)
+                .default_width(420.0)
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {
                     ui.label("Add a comment to the current selection:");
-                    ui.add(egui::TextEdit::multiline(&mut self.comment_draft).desired_rows(2).desired_width(f32::INFINITY));
-                    if ui.button("Add comment").clicked() { add = true; }
+                    ui.add(
+                        egui::TextEdit::multiline(&mut self.comment_draft)
+                            .desired_rows(2)
+                            .desired_width(f32::INFINITY),
+                    );
+                    if ui.button("Add comment").clicked() {
+                        add = true;
+                    }
                     ui.separator();
                     for (index, comment) in self.document.comments.iter().enumerate() {
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(if comment.resolved { "Resolved" } else { "Open" }).strong());
-                            ui.label(format!("{} ({}–{}): {}", index + 1, comment.start, comment.end, comment.text));
-                            if ui.small_button("Go to").clicked() { jump = Some(index); }
-                            if ui.small_button(if comment.resolved { "Reopen" } else { "Resolve" }).clicked() { resolve = Some(index); }
-                            if ui.small_button("Delete").clicked() { remove = Some(index); }
+                            ui.label(
+                                RichText::new(if comment.resolved { "Resolved" } else { "Open" })
+                                    .strong(),
+                            );
+                            ui.label(format!(
+                                "{} ({}–{}): {}",
+                                index + 1,
+                                comment.start,
+                                comment.end,
+                                comment.text
+                            ));
+                            if ui.small_button("Go to").clicked() {
+                                jump = Some(index);
+                            }
+                            if ui
+                                .small_button(if comment.resolved {
+                                    "Reopen"
+                                } else {
+                                    "Resolve"
+                                })
+                                .clicked()
+                            {
+                                resolve = Some(index);
+                            }
+                            if ui.small_button("Delete").clicked() {
+                                remove = Some(index);
+                            }
                         });
                     }
                 });
-            if add { self.add_comment(); }
+            if add {
+                self.add_comment();
+            }
             if let Some(index) = jump {
                 if let Some(comment) = self.document.comments.get(index) {
                     self.anchor = Some(comment.start);
@@ -4527,15 +6150,21 @@ impl RustWordApp {
             }
             if let Some(index) = resolve {
                 self.record_history();
-                if let Some(comment) = self.document.comments.get_mut(index) { comment.resolved = !comment.resolved; }
+                if let Some(comment) = self.document.comments.get_mut(index) {
+                    comment.resolved = !comment.resolved;
+                }
                 self.refresh_dirty();
             }
             if let Some(index) = remove {
                 self.record_history();
-                if index < self.document.comments.len() { self.document.comments.remove(index); }
+                if index < self.document.comments.len() {
+                    self.document.comments.remove(index);
+                }
                 self.refresh_dirty();
             }
-            if !open { self.show_comments = false; }
+            if !open {
+                self.show_comments = false;
+            }
         }
         if self.show_version_history {
             let mut open = true;
@@ -4547,23 +6176,29 @@ impl RustWordApp {
                 .default_width(480.0)
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {
-                    ui.label("Versions are created when you save and when you choose Save version.");
+                    ui.label(
+                        "Versions are created when you save and when you choose Save version.",
+                    );
                     ui.separator();
                     if versions.is_empty() {
                         ui.label("No saved versions yet.");
                     } else {
-                        egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
-                            for (index, version) in versions.iter().enumerate().rev() {
-                                ui.horizontal(|ui| {
-                                    ui.vertical(|ui| {
-                                        ui.label(RichText::new(&version.label).strong());
-                                        ui.label(version.created_at.as_str());
+                        egui::ScrollArea::vertical()
+                            .max_height(360.0)
+                            .show(ui, |ui| {
+                                for (index, version) in versions.iter().enumerate().rev() {
+                                    ui.horizontal(|ui| {
+                                        ui.vertical(|ui| {
+                                            ui.label(RichText::new(&version.label).strong());
+                                            ui.label(version.created_at.as_str());
+                                        });
+                                        if ui.button("Restore").clicked() {
+                                            restore = Some(index);
+                                        }
                                     });
-                                    if ui.button("Restore").clicked() { restore = Some(index); }
-                                });
-                                ui.separator();
-                            }
-                        });
+                                    ui.separator();
+                                }
+                            });
                     }
                 });
             if let Some(index) = restore {
@@ -4576,7 +6211,9 @@ impl RustWordApp {
         if self.show_compare {
             let mut open = true;
             egui::Window::new("Compare documents")
-                .open(&mut open).resizable(true).default_size(Vec2::new(860.0, 560.0))
+                .open(&mut open)
+                .resizable(true)
+                .default_size(Vec2::new(860.0, 560.0))
                 .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {
                     if let Some(other) = &self.compare_document {
@@ -4591,21 +6228,180 @@ impl RustWordApp {
                         let previous: Vec<&str> = previous_text.lines().collect();
                         let aligned = compare_line_alignment(&current, &previous);
                         egui::ScrollArea::both().show(ui, |ui| {
-                            egui::Grid::new("document-compare-grid").striped(true).show(ui, |ui| {
-                                for (left_index, right_index) in aligned {
-                                    let left = left_index.and_then(|index| current.get(index)).copied().unwrap_or("");
-                                    let right = right_index.and_then(|index| previous.get(index)).copied().unwrap_or("");
-                                    let same = left == right;
-                                    ui.colored_label(if same { Color32::DARK_GRAY } else { Color32::from_rgb(30, 125, 70) }, if left_index.is_some() { left } else { "(no corresponding line)" });
-                                    ui.colored_label(if same { Color32::DARK_GRAY } else { Color32::from_rgb(180, 55, 55) }, if right_index.is_some() { right } else { "(no corresponding line)" });
-                                    ui.end_row();
-                                }
-                            });
+                            egui::Grid::new("document-compare-grid")
+                                .striped(true)
+                                .show(ui, |ui| {
+                                    for (left_index, right_index) in aligned {
+                                        let left = left_index
+                                            .and_then(|index| current.get(index))
+                                            .copied()
+                                            .unwrap_or("");
+                                        let right = right_index
+                                            .and_then(|index| previous.get(index))
+                                            .copied()
+                                            .unwrap_or("");
+                                        let same = left == right;
+                                        ui.colored_label(
+                                            if same {
+                                                Color32::DARK_GRAY
+                                            } else {
+                                                Color32::from_rgb(30, 125, 70)
+                                            },
+                                            if left_index.is_some() {
+                                                left
+                                            } else {
+                                                "(no corresponding line)"
+                                            },
+                                        );
+                                        ui.colored_label(
+                                            if same {
+                                                Color32::DARK_GRAY
+                                            } else {
+                                                Color32::from_rgb(180, 55, 55)
+                                            },
+                                            if right_index.is_some() {
+                                                right
+                                            } else {
+                                                "(no corresponding line)"
+                                            },
+                                        );
+                                        ui.end_row();
+                                    }
+                                });
                         });
                     }
                 });
-            if !open { self.show_compare = false; }
+            if !open {
+                self.show_compare = false;
+            }
         }
+        if let Some(dialog) = self.security_dialog {
+            let title = match dialog {
+                SecurityDialog::ProtectFile => "Password protect document",
+                SecurityDialog::UnlockFile => "Open protected document",
+                SecurityDialog::SetEditPassword => "Restrict editing",
+                SecurityDialog::UnlockEditing => "Unlock editing",
+            };
+            let mut open = true;
+            let mut apply = false;
+            let mut cancel = false;
+            egui::Window::new(title)
+                .open(&mut open)
+                .resizable(false)
+                .collapsible(false)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.set_width(340.0);
+                    ui.label(match dialog {
+                        SecurityDialog::ProtectFile => {
+                            "Encrypts the native .rwd file. Use at least 10 characters."
+                        }
+                        SecurityDialog::UnlockFile => {
+                            "Enter the password used to encrypt this .rwd document."
+                        }
+                        SecurityDialog::SetEditPassword => {
+                            "Choose a password required before editing. Use at least 10 characters."
+                        }
+                        SecurityDialog::UnlockEditing => "Enter the editing password to continue.",
+                    });
+                    ui.add_space(6.0);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.security_password)
+                            .password(true)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("Password"),
+                    );
+                    if dialog == SecurityDialog::UnlockFile {
+                        ui.checkbox(&mut self.security_open_read_only, "Open read-only");
+                    }
+                    if matches!(
+                        dialog,
+                        SecurityDialog::ProtectFile | SecurityDialog::SetEditPassword
+                    ) {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.security_password_confirm)
+                                .password(true)
+                                .desired_width(f32::INFINITY)
+                                .hint_text("Confirm password"),
+                        );
+                    }
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .button(match dialog {
+                                SecurityDialog::UnlockFile | SecurityDialog::UnlockEditing => {
+                                    "Unlock"
+                                }
+                                _ => "Apply",
+                            })
+                            .clicked()
+                        {
+                            apply = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+            if apply && self.apply_security_dialog(dialog) {
+                self.security_dialog = None;
+                self.security_password.clear();
+                self.security_password_confirm.clear();
+            } else if cancel || !open {
+                self.security_dialog = None;
+                self.security_password.clear();
+                self.security_password_confirm.clear();
+                self.remove_edit_restriction_after_unlock = false;
+            }
+        }
+
+        if self.show_properties {
+            let mut open = true;
+            let mut apply = false;
+            let mut cancel = false;
+            egui::Window::new("Document properties")
+                .open(&mut open)
+                .resizable(false)
+                .collapsible(false)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.set_width(390.0);
+                    ui.label("Title");
+                    ui.text_edit_singleline(&mut self.property_title);
+                    ui.label("Author");
+                    ui.text_edit_singleline(&mut self.property_author);
+                    ui.label("Subject");
+                    ui.text_edit_singleline(&mut self.property_subject);
+                    ui.label("Keywords");
+                    ui.text_edit_singleline(&mut self.property_keywords);
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Save properties").clicked() {
+                            apply = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+            if apply {
+                let properties = DocumentProperties {
+                    title: self.property_title.trim().to_owned(),
+                    author: self.property_author.trim().to_owned(),
+                    subject: self.property_subject.trim().to_owned(),
+                    keywords: self.property_keywords.trim().to_owned(),
+                };
+                if properties != self.document.properties {
+                    self.record_history();
+                    self.document.properties = properties;
+                    self.refresh_dirty();
+                }
+                self.show_properties = false;
+            } else if cancel || !open {
+                self.show_properties = false;
+            }
+        }
+
         if self.show_about {
             egui::Window::new("About RustWord")
                 .open(&mut self.show_about)
@@ -4667,6 +6463,7 @@ impl eframe::App for RustWordApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let locked_document = self.is_edit_locked().then(|| self.document.clone());
         self.sync_collaboration(ctx);
         if ctx.input(|input| input.viewport().close_requested()) && self.dirty {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -4704,8 +6501,14 @@ impl eframe::App for RustWordApp {
         let misspellings: Vec<_> = proofing::misspelled_ranges(&plain_text, self.proofing_language)
             .into_iter()
             .filter(|(start, end)| {
-                let word: String = plain_text.chars().skip(*start).take(end.saturating_sub(*start)).collect();
-                !self.ignored_misspellings.contains(&(self.proofing_language, word))
+                let word: String = plain_text
+                    .chars()
+                    .skip(*start)
+                    .take(end.saturating_sub(*start))
+                    .collect();
+                !self
+                    .ignored_misspellings
+                    .contains(&(self.proofing_language, word))
             })
             .collect();
         egui::CentralPanel::default()
@@ -4757,9 +6560,18 @@ impl eframe::App for RustWordApp {
                         .corner_radius(6.0)
                         .inner_margin(egui::Margin::symmetric(8, 4))
                         .show(ui, |ui| {
-                            if ribbon_pill(ui, None, None, "Exit focus mode", false, true, 0.0, false)
-                                .on_hover_text("Exit focus mode (Esc)")
-                                .clicked()
+                            if ribbon_pill(
+                                ui,
+                                None,
+                                None,
+                                "Exit focus mode",
+                                false,
+                                true,
+                                0.0,
+                                false,
+                            )
+                            .on_hover_text("Exit focus mode (Esc)")
+                            .clicked()
                             {
                                 self.focus_mode = false;
                             }
@@ -4767,6 +6579,24 @@ impl eframe::App for RustWordApp {
                 });
         }
         self.dialogs(ctx);
+        if let Some(original) = locked_document
+            && self.is_edit_locked()
+        {
+            let mut content_candidate = self.document.clone();
+            content_candidate.read_only = original.read_only;
+            content_candidate.edit_password = original.edit_password.clone();
+            content_candidate.properties = original.properties.clone();
+            if content_candidate != original {
+                let read_only = self.document.read_only;
+                let edit_password = self.document.edit_password.clone();
+                let properties = self.document.properties.clone();
+                self.document = original;
+                self.document.read_only = read_only;
+                self.document.edit_password = edit_password;
+                self.document.properties = properties;
+                self.refresh_dirty();
+            }
+        }
         self.toast(ctx);
 
         let dropped = ctx.input(|input| input.raw.dropped_files.clone());
@@ -4836,11 +6666,11 @@ fn file_menu_button(
         let visuals = ui.visuals_mut();
         visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(35, 93, 171);
         visuals.widgets.inactive.fg_stroke.color = Color32::WHITE;
-        visuals.widgets.hovered.bg_fill = Color32::BLACK;
-        visuals.widgets.hovered.weak_bg_fill = Color32::BLACK;
+        visuals.widgets.hovered.bg_fill = Color32::from_rgb(35, 93, 171);
+        visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(35, 93, 171);
         visuals.widgets.hovered.fg_stroke.color = Color32::WHITE;
-        visuals.widgets.active.bg_fill = Color32::BLACK;
-        visuals.widgets.active.weak_bg_fill = Color32::BLACK;
+        visuals.widgets.active.bg_fill = Color32::from_rgb(35, 93, 171);
+        visuals.widgets.active.weak_bg_fill = Color32::from_rgb(35, 93, 171);
         visuals.widgets.active.fg_stroke.color = Color32::WHITE;
         visuals.widgets.open.weak_bg_fill = Color32::from_rgb(35, 93, 171);
         visuals.widgets.open.fg_stroke.color = Color32::WHITE;
@@ -4872,14 +6702,16 @@ const LAYOUT_GROUPS: [f32; 3] = [324.0, 158.0, 148.0];
 const VIEW_GROUPS: [f32; 3] = [334.0, 356.0, 176.0];
 const REVIEW_GROUPS: [f32; 3] = [184.0, 230.0, 150.0];
 const REFERENCES_GROUPS: [f32; 5] = [186.0, 154.0, 166.0, 162.0, 112.0];
-const COLLABORATION_GROUPS: [f32; 4] = [260.0, 180.0, 220.0, 180.0];
+const COLLABORATION_GROUPS: [f32; 5] = [245.0, 180.0, 230.0, 210.0, 175.0];
+const SECURITY_GROUPS: [f32; 3] = [270.0, 325.0, 270.0];
 const HOME_RIBBON_HEIGHT: f32 = 80.0;
 const INSERT_RIBBON_HEIGHT: f32 = 170.0;
 const LAYOUT_RIBBON_HEIGHT: f32 = 80.0;
 const VIEW_RIBBON_HEIGHT: f32 = 48.0;
 const REVIEW_RIBBON_HEIGHT: f32 = 120.0;
 const REFERENCES_RIBBON_HEIGHT: f32 = 88.0;
-const COLLABORATION_RIBBON_HEIGHT: f32 = 84.0;
+const COLLABORATION_RIBBON_HEIGHT: f32 = 72.0;
+const SECURITY_RIBBON_HEIGHT: f32 = 72.0;
 const LIGHT_CANVAS_BACKDROP: Color32 = Color32::from_rgb(232, 235, 240);
 const DARK_CANVAS_BACKDROP: Color32 = Color32::from_rgb(38, 42, 49);
 const LIGHT_CANVAS_GRID: Color32 = Color32::from_rgb(214, 220, 229);
@@ -5074,11 +6906,7 @@ fn ribbon_pill(
     let painter = ui.painter();
     let galley = painter.layout_no_wrap(label.to_owned(), FontId::proportional(12.5), text_color);
     let glyph_galley = glyph.map(|glyph| {
-        painter.layout_no_wrap(
-            glyph.to_owned(),
-            FontId::proportional(14.0),
-            text_color,
-        )
+        painter.layout_no_wrap(glyph.to_owned(), FontId::proportional(14.0), text_color)
     });
     let mut content_width = 0.0;
     if let Some(glyph) = &glyph_galley {
@@ -5262,7 +7090,12 @@ fn ribbon_letter(
     response
 }
 
-fn ribbon_menu(ui: &mut egui::Ui, label: &str, width: f32, add_contents: impl FnOnce(&mut egui::Ui)) {
+fn ribbon_menu(
+    ui: &mut egui::Ui,
+    label: &str,
+    width: f32,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
     let popup_id = ui.make_persistent_id(("ribbon-menu", label));
     let selected = ui.memory(|memory| memory.is_popup_open(popup_id));
     let response = ribbon_pill(ui, None, None, label, selected, true, width, true);
@@ -5300,8 +7133,11 @@ fn ribbon_color_menu(
         paint_ribbon_button_frame(painter, rect, open, true, response.hovered(), 6.0);
         let text_color = ribbon_fg(open, true);
         let font_size = if label.len() > 1 { 11.0 } else { 14.0 };
-        let galley =
-            painter.layout_no_wrap(label.to_owned(), FontId::proportional(font_size), text_color);
+        let galley = painter.layout_no_wrap(
+            label.to_owned(),
+            FontId::proportional(font_size),
+            text_color,
+        );
         let divider_x = rect.right() - 17.0;
         let main_center_x = (rect.left() + divider_x) / 2.0;
         let label_y = rect.center().y - 4.5 - galley.size().y / 2.0;
@@ -5376,8 +7212,7 @@ fn ribbon_palette_grid(ui: &mut egui::Ui, colors: &[(&str, [u8; 3])]) -> Option<
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
         for (name, rgb) in colors {
-            let (rect, response) =
-                ui.allocate_exact_size(Vec2::splat(24.0), egui::Sense::click());
+            let (rect, response) = ui.allocate_exact_size(Vec2::splat(24.0), egui::Sense::click());
             if ui.is_rect_visible(rect) {
                 let painter = ui.painter();
                 painter.rect_filled(rect, 4.0, Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
@@ -5501,12 +7336,7 @@ fn labeled_ribbon_control(
     );
 }
 
-fn paint_ribbon_icon(
-    painter: &egui::Painter,
-    icon: RIcon,
-    rect: egui::Rect,
-    color: Color32,
-) {
+fn paint_ribbon_icon(painter: &egui::Painter, icon: RIcon, rect: egui::Rect, color: Color32) {
     let s = rect.width() / 16.0;
     let on_accent = color == Color32::WHITE;
     let blue = if on_accent {
@@ -5544,14 +7374,15 @@ fn paint_ribbon_icon(
             color,
         );
     };
-    let rect_stroke = |x0: f32, y0: f32, x1: f32, y1: f32, radius: f32, width: f32, color: Color32| {
-        painter.rect_stroke(
-            egui::Rect::from_min_max(point(x0, y0), point(x1, y1)),
-            radius * s,
-            stroke(width, color),
-            egui::StrokeKind::Inside,
-        );
-    };
+    let rect_stroke =
+        |x0: f32, y0: f32, x1: f32, y1: f32, radius: f32, width: f32, color: Color32| {
+            painter.rect_stroke(
+                egui::Rect::from_min_max(point(x0, y0), point(x1, y1)),
+                radius * s,
+                stroke(width, color),
+                egui::StrokeKind::Inside,
+            );
+        };
     let circle_fill = |cx: f32, cy: f32, radius: f32, color: Color32| {
         painter.circle_filled(point(cx, cy), radius * s, color);
     };
@@ -5723,8 +7554,7 @@ fn paint_ribbon_icon(
                     center.1 + radius * angle.sin(),
                 ));
             }
-            let screen: Vec<egui::Pos2> =
-                points.iter().map(|&(x, y)| point(x, y)).collect();
+            let screen: Vec<egui::Pos2> = points.iter().map(|&(x, y)| point(x, y)).collect();
             painter.add(egui::Shape::convex_polygon(screen, amber, Stroke::NONE));
             closed_line(&points, 1.2, color);
         }
@@ -5736,7 +7566,11 @@ fn paint_ribbon_icon(
         }
         RIcon::SmartArt => {
             rect_fill(1.6, 6.0, 5.8, 10.0, 0.7, blue);
-            line(&[(5.8, 8.0), (8.2, 8.0), (8.2, 4.6), (10.6, 4.6)], 1.4, color);
+            line(
+                &[(5.8, 8.0), (8.2, 8.0), (8.2, 4.6), (10.6, 4.6)],
+                1.4,
+                color,
+            );
             line(&[(8.2, 8.0), (8.2, 11.4), (10.6, 11.4)], 1.4, color);
             rect_stroke(10.6, 2.6, 14.4, 6.6, 0.7, 1.4, color);
             rect_stroke(10.6, 9.4, 14.4, 13.4, 0.7, 1.4, color);
@@ -5760,10 +7594,14 @@ mod tests {
 
     #[test]
     fn french_dictionary_checks_common_words_and_affixes() {
-        assert!(proofing::misspelled_ranges("bonjour, le monde", ProofingLanguage::French).is_empty());
+        assert!(
+            proofing::misspelled_ranges("bonjour, le monde", ProofingLanguage::French).is_empty()
+        );
         assert!(proofing::misspelled_ranges("les chats", ProofingLanguage::French).is_empty());
         assert!(proofing::misspelled_ranges("l'homme", ProofingLanguage::French).is_empty());
-        assert!(proofing::misspelled_ranges("bonjourr", ProofingLanguage::French).contains(&(0, 8)));
+        assert!(
+            proofing::misspelled_ranges("bonjourr", ProofingLanguage::French).contains(&(0, 8))
+        );
     }
 
     #[test]
@@ -5846,15 +7684,15 @@ mod tests {
                     Vec2::new(520.0, 400.0),
                     Layout::top_down(UiAlign::Min),
                     |ui| {
-                container_rect = ui.max_rect();
-                ui.horizontal_wrapped(|ui| {
-                    for index in 0..4 {
-                        let response = ribbon_group(ui, "Group", 200.0, 90.0, |ui| {
-                            ui.add(Button::new(format!("Button {index}")));
+                        container_rect = ui.max_rect();
+                        ui.horizontal_wrapped(|ui| {
+                            for index in 0..4 {
+                                let response = ribbon_group(ui, "Group", 200.0, 90.0, |ui| {
+                                    ui.add(Button::new(format!("Button {index}")));
+                                });
+                                group_rects.push(response.rect);
+                            }
                         });
-                        group_rects.push(response.rect);
-                    }
-                });
                     },
                 );
             });
@@ -5886,6 +7724,9 @@ mod tests {
             ("Layout", &LAYOUT_GROUPS[..]),
             ("View", &VIEW_GROUPS[..]),
             ("Review", &REVIEW_GROUPS[..]),
+            ("References", &REFERENCES_GROUPS[..]),
+            ("Collaborate", &COLLABORATION_GROUPS[..]),
+            ("Security", &SECURITY_GROUPS[..]),
         ] {
             let width = ribbon_row_width(groups);
             assert!(
@@ -5947,10 +7788,8 @@ mod tests {
                                 RIcon::Table,
                                 RIcon::TextBox,
                             ] {
-                                let (rect, _) = ui.allocate_exact_size(
-                                    Vec2::splat(22.0),
-                                    egui::Sense::hover(),
-                                );
+                                let (rect, _) =
+                                    ui.allocate_exact_size(Vec2::splat(22.0), egui::Sense::hover());
                                 paint_ribbon_icon(ui.painter(), icon, rect, RIBBON_TEXT);
                             }
                         });
@@ -5966,16 +7805,8 @@ mod tests {
                                 false,
                             );
                             pill_width = pill.rect.width();
-                            let disabled = ribbon_pill(
-                                ui,
-                                None,
-                                None,
-                                "Disabled",
-                                false,
-                                false,
-                                0.0,
-                                false,
-                            );
+                            let disabled =
+                                ribbon_pill(ui, None, None, "Disabled", false, false, 0.0, false);
                             assert!(!disabled.clicked());
                             let big = ribbon_big(ui, RIcon::Paste, "Paste", false, true);
                             assert_eq!(big.rect.size(), Vec2::new(58.0, 64.0));

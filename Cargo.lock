@@ -5438,6 +5438,7 @@ dependencies = [
  "image",
  "regex",
  "rfd",
+ "ring",
  "serde",
  "serde_json",
 ]

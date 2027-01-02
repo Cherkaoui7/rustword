@@ -326,7 +326,9 @@ impl Default for TableCellFormat {
     }
 }
 
-fn default_cell_line_spacing() -> f32 { 1.25 }
+fn default_cell_line_spacing() -> f32 {
+    1.25
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub enum InlineElement {
@@ -402,22 +404,37 @@ pub enum InlineElement {
     },
 }
 
-fn default_table_cell_width() -> f32 { 90.0 }
-fn default_table_row_height() -> f32 { 26.0 }
-fn default_table_border_width() -> f32 { 1.0 }
-fn default_table_border_color() -> [u8; 3] { [150, 150, 150] }
-fn default_true() -> bool { true }
-fn default_table_cell_font_size() -> f32 { 10.0 }
+fn default_table_cell_width() -> f32 {
+    90.0
+}
+fn default_table_row_height() -> f32 {
+    26.0
+}
+fn default_table_border_width() -> f32 {
+    1.0
+}
+fn default_table_border_color() -> [u8; 3] {
+    [150, 150, 150]
+}
+fn default_true() -> bool {
+    true
+}
+fn default_table_cell_font_size() -> f32 {
+    10.0
+}
 
 impl InlineElement {
     pub fn plain_text(&self) -> String {
         match self {
             Self::Image { .. } => "[Image]".to_string(),
-            Self::Shape { kind, .. } => format!("[{}]", match kind {
-                ShapeKind::Rectangle => "Rectangle",
-                ShapeKind::Ellipse => "Ellipse",
-                ShapeKind::Arrow => "Arrow",
-            }),
+            Self::Shape { kind, .. } => format!(
+                "[{}]",
+                match kind {
+                    ShapeKind::Rectangle => "Rectangle",
+                    ShapeKind::Ellipse => "Ellipse",
+                    ShapeKind::Arrow => "Arrow",
+                }
+            ),
             Self::Table { cells, .. } => cells
                 .iter()
                 .map(|row| row.join(" | "))
@@ -522,6 +539,24 @@ pub struct DocumentVersion {
     pub content_json: String,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PasswordVerifier {
+    pub salt: Vec<u8>,
+    pub hash: Vec<u8>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DocumentProperties {
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub author: String,
+    #[serde(default)]
+    pub subject: String,
+    #[serde(default)]
+    pub keywords: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Document {
     pub paragraphs: Vec<Paragraph>,
@@ -545,6 +580,12 @@ pub struct Document {
     pub index_entries: Vec<IndexEntry>,
     #[serde(default)]
     pub versions: Vec<DocumentVersion>,
+    #[serde(default)]
+    pub read_only: bool,
+    #[serde(default)]
+    pub edit_password: Option<PasswordVerifier>,
+    #[serde(default)]
+    pub properties: DocumentProperties,
 }
 
 impl Default for Document {
@@ -561,13 +602,18 @@ impl Default for Document {
             academic_notes: Vec::new(),
             index_entries: Vec::new(),
             versions: Vec::new(),
+            read_only: false,
+            edit_password: None,
+            properties: DocumentProperties::default(),
         }
     }
 }
 
 impl Document {
     fn comments_inserted_at(&mut self, position: usize, count: usize) {
-        if count == 0 { return; }
+        if count == 0 {
+            return;
+        }
         for comment in &mut self.comments {
             if position <= comment.start {
                 comment.start += count;
@@ -579,12 +625,18 @@ impl Document {
     }
 
     fn comments_deleted_range(&mut self, start: usize, end: usize) {
-        if start >= end { return; }
+        if start >= end {
+            return;
+        }
         let count = end - start;
         let map = |position: usize| {
-            if position <= start { position }
-            else if position >= end { position - count }
-            else { start }
+            if position <= start {
+                position
+            } else if position >= end {
+                position - count
+            } else {
+                start
+            }
         };
         for comment in &mut self.comments {
             comment.start = map(comment.start);
@@ -655,9 +707,14 @@ impl Document {
     pub fn word_count(&self) -> usize {
         self.paragraphs
             .iter()
-            .map(|paragraph| paragraph.chars.iter()
-                .filter(|styled| styled.change != Some(ChangeMark::Deleted))
-                .map(|styled| styled.ch).collect::<String>())
+            .map(|paragraph| {
+                paragraph
+                    .chars
+                    .iter()
+                    .filter(|styled| styled.change != Some(ChangeMark::Deleted))
+                    .map(|styled| styled.ch)
+                    .collect::<String>()
+            })
             .collect::<Vec<_>>()
             .join(" ")
             .split_whitespace()
@@ -665,7 +722,15 @@ impl Document {
     }
 
     pub fn char_count(&self) -> usize {
-        self.paragraphs.iter().map(|p| p.chars.iter().filter(|styled| styled.change != Some(ChangeMark::Deleted)).count()).sum()
+        self.paragraphs
+            .iter()
+            .map(|p| {
+                p.chars
+                    .iter()
+                    .filter(|styled| styled.change != Some(ChangeMark::Deleted))
+                    .count()
+            })
+            .sum()
     }
 
     pub fn location(&self, mut position: usize) -> (usize, usize) {
@@ -710,7 +775,11 @@ impl Document {
                             space_before: format.space_before,
                             space_after: format.space_after,
                             break_before: BreakBefore::None,
-                            break_change: if self.track_changes { Some(ChangeMark::Inserted) } else { None },
+                            break_change: if self.track_changes {
+                                Some(ChangeMark::Inserted)
+                            } else {
+                                None
+                            },
                         },
                     );
                     position += 1;
@@ -759,11 +828,19 @@ impl Document {
         let end = end.min(self.len());
         for position in start..end {
             let (paragraph, local) = self.location(position);
-            if local == self.paragraphs.get(paragraph).map_or(usize::MAX, |p| p.chars.len())
+            if local
+                == self
+                    .paragraphs
+                    .get(paragraph)
+                    .map_or(usize::MAX, |p| p.chars.len())
                 && paragraph + 1 < self.paragraphs.len()
             {
                 self.paragraphs[paragraph + 1].break_change = Some(change);
-            } else if let Some(styled) = self.paragraphs.get_mut(paragraph).and_then(|p| p.chars.get_mut(local)) {
+            } else if let Some(styled) = self
+                .paragraphs
+                .get_mut(paragraph)
+                .and_then(|p| p.chars.get_mut(local))
+            {
                 styled.change = Some(change);
             }
         }
@@ -775,20 +852,33 @@ impl Document {
         let inserted: Vec<usize> = (start..end)
             .filter(|position| {
                 let (paragraph, local) = self.location(*position);
-                self.paragraphs.get(paragraph).and_then(|p| p.chars.get(local))
+                self.paragraphs
+                    .get(paragraph)
+                    .and_then(|p| p.chars.get(local))
                     .is_some_and(|styled| styled.change == Some(ChangeMark::Inserted))
             })
             .collect();
-        let inserted_breaks: Vec<usize> = (start..end).filter(|position| {
-            let (paragraph, local) = self.location(*position);
-            local == self.paragraphs.get(paragraph).map_or(usize::MAX, |p| p.chars.len())
-                && self.paragraphs.get(paragraph + 1).is_some_and(|p| p.break_change == Some(ChangeMark::Inserted))
-        }).collect();
+        let inserted_breaks: Vec<usize> = (start..end)
+            .filter(|position| {
+                let (paragraph, local) = self.location(*position);
+                local
+                    == self
+                        .paragraphs
+                        .get(paragraph)
+                        .map_or(usize::MAX, |p| p.chars.len())
+                    && self
+                        .paragraphs
+                        .get(paragraph + 1)
+                        .is_some_and(|p| p.break_change == Some(ChangeMark::Inserted))
+            })
+            .collect();
         let mut physical: Vec<usize> = inserted.iter().chain(&inserted_breaks).copied().collect();
         physical.sort_unstable();
         physical.dedup();
         let before_end = physical.iter().filter(|position| **position < end).count();
-        for position in physical.into_iter().rev() { self.delete_range(position, position + 1); }
+        for position in physical.into_iter().rev() {
+            self.delete_range(position, position + 1);
+        }
         let new_end = end.saturating_sub(before_end);
         self.mark_change(start, new_end, ChangeMark::Deleted);
         new_end
@@ -799,13 +889,24 @@ impl Document {
         let mut base = 0;
         for paragraph in &self.paragraphs {
             for (local, styled) in paragraph.chars.iter().enumerate() {
-                if styled.change == Some(ChangeMark::Deleted) { positions.push(base + local); }
+                if styled.change == Some(ChangeMark::Deleted) {
+                    positions.push(base + local);
+                }
             }
-            if paragraph.break_change == Some(ChangeMark::Deleted) && base > 0 { positions.push(base - 1); }
+            if paragraph.break_change == Some(ChangeMark::Deleted) && base > 0 {
+                positions.push(base - 1);
+            }
             base += paragraph.chars.len() + 1;
         }
-        for position in positions.into_iter().rev() { self.delete_range(position, position + 1); }
-        for paragraph in &mut self.paragraphs { paragraph.break_change = None; for styled in &mut paragraph.chars { styled.change = None; } }
+        for position in positions.into_iter().rev() {
+            self.delete_range(position, position + 1);
+        }
+        for paragraph in &mut self.paragraphs {
+            paragraph.break_change = None;
+            for styled in &mut paragraph.chars {
+                styled.change = None;
+            }
+        }
     }
 
     pub fn has_tracked_changes(&self) -> bool {
@@ -820,13 +921,24 @@ impl Document {
         let mut base = 0;
         for paragraph in &self.paragraphs {
             for (local, styled) in paragraph.chars.iter().enumerate() {
-                if styled.change == Some(ChangeMark::Inserted) { positions.push(base + local); }
+                if styled.change == Some(ChangeMark::Inserted) {
+                    positions.push(base + local);
+                }
             }
-            if paragraph.break_change == Some(ChangeMark::Inserted) && base > 0 { positions.push(base - 1); }
+            if paragraph.break_change == Some(ChangeMark::Inserted) && base > 0 {
+                positions.push(base - 1);
+            }
             base += paragraph.chars.len() + 1;
         }
-        for position in positions.into_iter().rev() { self.delete_range(position, position + 1); }
-        for paragraph in &mut self.paragraphs { paragraph.break_change = None; for styled in &mut paragraph.chars { styled.change = None; } }
+        for position in positions.into_iter().rev() {
+            self.delete_range(position, position + 1);
+        }
+        for paragraph in &mut self.paragraphs {
+            paragraph.break_change = None;
+            for styled in &mut paragraph.chars {
+                styled.change = None;
+            }
+        }
     }
 
     pub fn apply_style(&mut self, start: usize, end: usize, update: impl Fn(&mut TextStyle)) {
@@ -1332,7 +1444,10 @@ mod tests {
         else {
             panic!("expected image element");
         };
-        assert!(Arc::ptr_eq(rgba, original), "clones should share image data");
+        assert!(
+            Arc::ptr_eq(rgba, original),
+            "clones should share image data"
+        );
     }
 
     #[test]

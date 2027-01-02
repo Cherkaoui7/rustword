@@ -17,6 +17,7 @@ serde_json = "1"
 regex = "1"
 flate2 = "1"
 harper-core = { version = "3.2", default-features = false }
+ring = "0.17.14"
 
 [profile.release]
 lto = "thin"

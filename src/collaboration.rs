@@ -1,11 +1,14 @@
-use crate::document::Document;
+use crate::document::{Document, TextStyle};
+use base64::Engine;
+use ring::digest;
+use ring::rand::{SecureRandom, SystemRandom};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub struct Session {
     outgoing: SyncSender<Document>,
@@ -15,25 +18,37 @@ pub struct Session {
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
     description: String,
+    browser_token: Option<String>,
+    latest_document: Arc<Mutex<Option<Document>>>,
+    port: u16,
 }
 
 impl Session {
     pub fn host(port: u16) -> Result<Self, String> {
+        let mut token_bytes = [0u8; 24];
+        SystemRandom::new()
+            .fill(&mut token_bytes)
+            .map_err(|_| "Could not generate a browser sharing link.".to_owned())?;
+        let browser_token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(token_bytes);
         let listener = TcpListener::bind(("0.0.0.0", port)).map_err(|error| format!("Could not open sharing port {port}: {error}"))?;
+        let bound_port = listener.local_addr().map_err(|error| error.to_string())?.port();
         listener.set_nonblocking(true).map_err(|error| error.to_string())?;
         let (outgoing, outgoing_rx) = mpsc::sync_channel(1);
         let (incoming_tx, incoming) = mpsc::channel();
         let connected = Arc::new(AtomicBool::new(false));
         let awaiting_initial = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
+        let latest_document = Arc::new(Mutex::new(None));
         let worker_connected = connected.clone();
         let worker_stop = stop.clone();
+        let worker_token = browser_token.clone();
+        let worker_latest_document = latest_document.clone();
         let worker = thread::Builder::new().name("rustword-share-host".into()).spawn(move || {
             while !worker_stop.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, _)) => {
                         worker_connected.store(true, Ordering::Relaxed);
-                        bridge(stream, &outgoing_rx, &incoming_tx, &worker_stop);
+                        bridge_host(stream, &outgoing_rx, &incoming_tx, &worker_stop, &worker_token, &worker_latest_document);
                         worker_connected.store(false, Ordering::Relaxed);
                     }
                     Err(error) if error.kind() == ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(40)),
@@ -41,7 +56,7 @@ impl Session {
                 }
             }
         }).map_err(|error| error.to_string())?;
-        Ok(Self { outgoing, incoming, connected, awaiting_initial, stop, worker: Some(worker), description: format!("Host · port {port}") })
+        Ok(Self { outgoing, incoming, connected, awaiting_initial, stop, worker: Some(worker), description: format!("Host · port {bound_port}"), browser_token: Some(browser_token), latest_document, port: bound_port })
     }
 
     pub fn join(address: &str) -> Result<Self, String> {
@@ -54,16 +69,20 @@ impl Session {
         let connected = Arc::new(AtomicBool::new(true));
         let awaiting_initial = Arc::new(AtomicBool::new(true));
         let stop = Arc::new(AtomicBool::new(false));
+        let latest_document = Arc::new(Mutex::new(None));
         let worker_connected = connected.clone();
         let worker_stop = stop.clone();
         let worker = thread::Builder::new().name("rustword-share-peer".into()).spawn(move || {
-            bridge(stream, &outgoing_rx, &incoming_tx, &worker_stop);
+            bridge_native(stream, &outgoing_rx, &incoming_tx, &worker_stop, None, Vec::new());
             worker_connected.store(false, Ordering::Relaxed);
         }).map_err(|error| error.to_string())?;
-        Ok(Self { outgoing, incoming, connected, awaiting_initial, stop, worker: Some(worker), description: format!("Peer · {address}") })
+        Ok(Self { outgoing, incoming, connected, awaiting_initial, stop, worker: Some(worker), description: format!("Peer · {address}"), browser_token: None, latest_document, port: socket.port() })
     }
 
     pub fn send(&self, document: Document) -> bool {
+        if let Ok(mut latest) = self.latest_document.lock() {
+            *latest = Some(document.clone());
+        }
         match self.outgoing.try_send(document) {
             Ok(()) => true,
             Err(TrySendError::Full(_)) => false,
@@ -87,6 +106,8 @@ impl Session {
     pub fn connected(&self) -> bool { self.connected.load(Ordering::Relaxed) }
     pub fn awaiting_initial(&self) -> bool { self.awaiting_initial.load(Ordering::Relaxed) }
     pub fn description(&self) -> &str { &self.description }
+    pub fn browser_token(&self) -> Option<&str> { self.browser_token.as_deref() }
+    pub fn port(&self) -> u16 { self.port }
 }
 
 impl Drop for Session {
@@ -98,12 +119,268 @@ impl Drop for Session {
     }
 }
 
-fn bridge(mut stream: TcpStream, outgoing: &Receiver<Document>, incoming: &mpsc::Sender<Document>, stop: &AtomicBool) {
+fn bridge_host(
+    mut stream: TcpStream,
+    outgoing: &Receiver<Document>,
+    incoming: &mpsc::Sender<Document>,
+    stop: &AtomicBool,
+    token: &str,
+    latest_document: &Arc<Mutex<Option<Document>>>,
+) {
     if stream.set_nonblocking(true).is_err() { return; }
+    let mut request = Vec::new();
+    let mut first_document = None;
+    let mut first_document_at = None;
+    let mut read_buffer = [0u8; 8192];
+    while !stop.load(Ordering::Relaxed) {
+        match stream.read(&mut read_buffer) {
+            Ok(0) => return,
+            Ok(count) => {
+                request.extend_from_slice(&read_buffer[..count]);
+                if request.len() > 16 * 1024 { return; }
+                if request.starts_with(b"GET ") {
+                    if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                        handle_browser_http(stream, &request, outgoing, incoming, stop, token, latest_document);
+                        return;
+                    }
+                } else if !request.is_empty() {
+                    bridge_native(stream, outgoing, incoming, stop, first_document, request);
+                    return;
+                }
+            }
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => return,
+        }
+        if first_document.is_none() {
+            if let Ok(document) = outgoing.try_recv() {
+                first_document = Some(document);
+                first_document_at = Some(Instant::now());
+            }
+        }
+        if first_document.is_some()
+            && first_document_at.is_some_and(|started| started.elapsed() > Duration::from_millis(300))
+        {
+            bridge_native(stream, outgoing, incoming, stop, first_document, request);
+            return;
+        }
+        thread::sleep(Duration::from_millis(8));
+    }
+}
+
+fn handle_browser_http(
+    mut stream: TcpStream,
+    request: &[u8],
+    outgoing: &Receiver<Document>,
+    incoming: &mpsc::Sender<Document>,
+    stop: &AtomicBool,
+    token: &str,
+    latest_document: &Arc<Mutex<Option<Document>>>,
+) {
+    let request = String::from_utf8_lossy(request);
+    let request_line = request.lines().next().unwrap_or_default();
+    let mut parts = request_line.split_whitespace();
+    let _method = parts.next().unwrap_or_default();
+    let path = parts.next().unwrap_or_default();
+    let supplied_token = path
+        .split_once("token=")
+        .map(|(_, value)| value.split('&').next().unwrap_or_default())
+        .unwrap_or_default();
+    if supplied_token != token {
+        let _ = stream.set_nonblocking(false);
+        let body = "This RustWord sharing link is invalid or expired.";
+        let response = format!(
+            "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(), body
+        );
+        let _ = stream.write_all(response.as_bytes());
+        return;
+    }
+    if path.starts_with("/collab?") {
+        let websocket_key = request.lines().find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("Sec-WebSocket-Key").then_some(value.trim())
+        });
+        let Some(websocket_key) = websocket_key else { return };
+        let accept_input = format!("{websocket_key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+        let accept = base64::engine::general_purpose::STANDARD
+            .encode(digest::digest(&digest::SHA1_FOR_LEGACY_USE_ONLY, accept_input.as_bytes()));
+        let response = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+        );
+        if stream.set_nonblocking(false).is_err() || stream.write_all(response.as_bytes()).is_err() { return; }
+        let _ = stream.set_nonblocking(true);
+        bridge_browser(stream, outgoing, incoming, stop, latest_document);
+        return;
+    }
+    if path == "/" || path.starts_with("/?") || path.starts_with("/index.html?") {
+        let _ = stream.set_nonblocking(false);
+        let page = include_str!("../assets/rustword-browser.html");
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            page.len(), page
+        );
+        let _ = stream.write_all(response.as_bytes());
+        return;
+    }
+    let _ = stream.set_nonblocking(false);
+    let body = "Not found";
+    let response = format!(
+        "HTTP/1.1 404 Not Found\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(), body
+    );
+    let _ = stream.write_all(response.as_bytes());
+}
+
+#[derive(serde::Deserialize)]
+struct BrowserEdit {
+    #[serde(rename = "type")]
+    kind: String,
+    text: String,
+}
+
+fn bridge_browser(
+    mut stream: TcpStream,
+    outgoing: &Receiver<Document>,
+    incoming: &mpsc::Sender<Document>,
+    stop: &AtomicBool,
+    shared_latest: &Arc<Mutex<Option<Document>>>,
+) {
+    let mut received = Vec::new();
     let mut pending = Vec::new();
     let mut write_at = 0usize;
+    let mut latest_document = shared_latest.lock().ok().and_then(|latest| latest.clone());
+    if let Some(document) = &latest_document {
+        let message = serde_json::json!({ "type": "document", "text": document.plain_text() });
+        pending = websocket_frame(message.to_string().as_bytes());
+    }
     let mut read_buffer = [0u8; 8192];
-    let mut received = Vec::new();
+    while !stop.load(Ordering::Relaxed) {
+        if pending.is_empty() {
+            if let Ok(document) = outgoing.try_recv() {
+                let message = serde_json::json!({ "type": "document", "text": document.plain_text() });
+                pending = websocket_frame(message.to_string().as_bytes());
+                latest_document = Some(document);
+                if let (Ok(mut shared), Some(latest)) = (shared_latest.lock(), latest_document.as_ref()) {
+                    *shared = Some(latest.clone());
+                }
+                write_at = 0;
+            }
+        }
+        if write_at < pending.len() {
+            match stream.write(&pending[write_at..]) {
+                Ok(0) => return,
+                Ok(count) => {
+                    write_at += count;
+                    if write_at == pending.len() { pending.clear(); write_at = 0; }
+                }
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => return,
+            }
+        }
+        match stream.read(&mut read_buffer) {
+            Ok(0) => return,
+            Ok(count) => received.extend_from_slice(&read_buffer[..count]),
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+            Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => return,
+        }
+        loop {
+            let frame = match take_websocket_frame(&mut received) {
+                Ok(Some(frame)) => frame,
+                Ok(None) => break,
+                Err(()) => return,
+            };
+            match frame.0 {
+                1 => {
+                    let Ok(edit) = serde_json::from_slice::<BrowserEdit>(&frame.1) else { continue };
+                    if edit.kind != "edit" || edit.text.len() > 16 * 1024 * 1024 { continue; }
+                    let mut document = latest_document.clone().unwrap_or_default();
+                    document.paragraphs = Document::from_text(&edit.text, TextStyle::default()).paragraphs;
+                    latest_document = Some(document.clone());
+                    if let Ok(mut shared) = shared_latest.lock() {
+                        *shared = Some(document.clone());
+                    }
+                    if incoming.send(document).is_err() { return; }
+                }
+                8 => return,
+                9 => { let _ = stream.write(&websocket_control_frame(10, &frame.1)); }
+                _ => {}
+            }
+        }
+        if received.len() > 32 * 1024 * 1024 { return; }
+        thread::sleep(Duration::from_millis(12));
+    }
+}
+
+fn websocket_frame(payload: &[u8]) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(payload.len() + 10);
+    frame.push(0x81);
+    if payload.len() < 126 {
+        frame.push(payload.len() as u8);
+    } else if payload.len() <= u16::MAX as usize {
+        frame.push(126);
+        frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    } else {
+        frame.push(127);
+        frame.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+    }
+    frame.extend_from_slice(payload);
+    frame
+}
+
+fn websocket_control_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
+    let mut frame = vec![0x80 | opcode, payload.len() as u8];
+    frame.extend_from_slice(payload);
+    frame
+}
+
+fn take_websocket_frame(buffer: &mut Vec<u8>) -> Result<Option<(u8, Vec<u8>)>, ()> {
+    if buffer.len() < 2 { return Ok(None); }
+    let opcode = buffer[0] & 0x0f;
+    let masked = buffer[1] & 0x80 != 0;
+    let mut length = (buffer[1] & 0x7f) as usize;
+    let mut header: usize = 2;
+    if length == 126 {
+        if buffer.len() < 4 { return Ok(None); }
+        length = u16::from_be_bytes([buffer[2], buffer[3]]) as usize;
+        header = 4;
+    } else if length == 127 {
+        if buffer.len() < 10 { return Ok(None); }
+        let length64 = u64::from_be_bytes(buffer[2..10].try_into().map_err(|_| ())?);
+        length = usize::try_from(length64).map_err(|_| ())?;
+        header = 10;
+    }
+    if length > 16 * 1024 * 1024 { return Err(()); }
+    let mask_start = header;
+    if masked { header += 4; }
+    let total = header.checked_add(length).ok_or(())?;
+    if buffer.len() < total { return Ok(None); }
+    let mut payload = buffer[header..total].to_vec();
+    if masked {
+        let mask = &buffer[mask_start..mask_start + 4];
+        for (index, byte) in payload.iter_mut().enumerate() { *byte ^= mask[index % 4]; }
+    }
+    buffer.drain(..total);
+    Ok(Some((opcode, payload)))
+}
+
+pub fn local_ipv4_address() -> Option<String> {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect("8.8.8.8:80").ok()?;
+    Some(socket.local_addr().ok()?.ip().to_string())
+}
+
+fn bridge_native(mut stream: TcpStream, outgoing: &Receiver<Document>, incoming: &mpsc::Sender<Document>, stop: &AtomicBool, first_document: Option<Document>, initial_received: Vec<u8>) {
+    if stream.set_nonblocking(true).is_err() { return; }
+    let mut pending = first_document
+        .and_then(|document| serde_json::to_vec(&document).ok())
+        .unwrap_or_default();
+    if !pending.is_empty() { pending.push(b'\n'); }
+    let mut write_at = 0usize;
+    let mut read_buffer = [0u8; 8192];
+    let mut received = initial_received;
     while !stop.load(Ordering::Relaxed) {
         if pending.is_empty() {
             if let Ok(document) = outgoing.try_recv() {
@@ -141,5 +418,81 @@ fn bridge(mut stream: TcpStream, outgoing: &Receiver<Document>, incoming: &mpsc:
             Err(_) => break,
         }
         thread::sleep(Duration::from_millis(12));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn browser_guest_receives_page_and_shared_document_over_websocket() {
+        let session = Session::host(0).expect("start a local sharing session");
+        let mut document = Document::from_text("Browser collaboration works", TextStyle::default());
+        document.properties.author = "Shared author".to_owned();
+        assert!(session.send(document));
+        let token = session.browser_token().unwrap();
+
+        let mut page = TcpStream::connect(("127.0.0.1", session.port())).unwrap();
+        page.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        write!(page, "GET /?token={token} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").unwrap();
+        let mut page_response = String::new();
+        page.read_to_string(&mut page_response).unwrap();
+        assert!(page_response.starts_with("HTTP/1.1 200 OK"));
+        assert!(page_response.contains("RustWord browser editor"));
+
+        let mut socket = TcpStream::connect(("127.0.0.1", session.port())).unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        write!(
+            socket,
+            "GET /collab?token={token} HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        )
+        .unwrap();
+        let mut data = Vec::new();
+        let mut buffer = [0u8; 4096];
+        let header_end = loop {
+            let count = socket.read(&mut buffer).unwrap();
+            assert_ne!(count, 0, "server closed before sending the browser document");
+            data.extend_from_slice(&buffer[..count]);
+            if let Some(end) = data.windows(4).position(|window| window == b"\r\n\r\n") {
+                let header_end = end + 4;
+                if data.len() >= header_end + 2 { break header_end; }
+            }
+        };
+        let response = String::from_utf8_lossy(&data[..header_end]);
+        assert!(response.starts_with("HTTP/1.1 101 Switching Protocols"));
+        let mut frame_bytes = data[header_end..].to_vec();
+        let (opcode, payload) = loop {
+            if let Some(frame) = take_websocket_frame(&mut frame_bytes).unwrap() { break frame; }
+            let count = socket.read(&mut buffer).unwrap();
+            assert_ne!(count, 0, "server closed before sending the browser document");
+            frame_bytes.extend_from_slice(&buffer[..count]);
+        };
+        assert_eq!(opcode, 1);
+        let message: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+        assert_eq!(message["type"], "document");
+        assert_eq!(message["text"], "Browser collaboration works");
+
+        let edit = serde_json::json!({ "type": "edit", "text": "Edited in the browser" })
+            .to_string()
+            .into_bytes();
+        let mask = [13u8, 29, 47, 61];
+        let mut edit_frame = vec![0x81, 0x80 | edit.len() as u8];
+        edit_frame.extend_from_slice(&mask);
+        edit_frame.extend(
+            edit.iter()
+                .enumerate()
+                .map(|(index, byte)| *byte ^ mask[index % 4]),
+        );
+        socket.write_all(&edit_frame).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let edited_document = loop {
+            if let Some(document) = session.receive_latest() { break document; }
+            assert!(Instant::now() < deadline, "browser edit was not forwarded to RustWord");
+            thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(edited_document.plain_text(), "Edited in the browser");
+        assert_eq!(edited_document.properties.author, "Shared author");
     }
 }

@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>RustWord browser editor</title>
+  <style>
+    :root { color-scheme: light; font: 16px system-ui, sans-serif; color: #263244; background: #edf1f6; }
+    body { margin: 0; }
+    header { display:flex; align-items:center; gap:12px; padding:14px 20px; color:white; background:#235dab; }
+    header strong { font-size:20px; }
+    #status { margin-left:auto; font-size:13px; opacity:.9; }
+    main { max-width:1000px; margin:24px auto; padding:0 16px; }
+    .notice { margin:0 0 12px; padding:10px 12px; border:1px solid #d7e0eb; border-radius:8px; background:white; color:#566579; font-size:13px; }
+    textarea { box-sizing:border-box; width:100%; min-height:68vh; resize:vertical; padding:42px 48px; border:1px solid #cbd5e1; border-radius:6px; box-shadow:0 4px 18px #1d35571a; background:white; color:#222c39; font:18px/1.65 Georgia,serif; outline:none; }
+    textarea:focus { border-color:#4784ce; }
+    @media (max-width:600px) { main { margin:12px auto; padding:0 8px; } textarea { padding:24px 18px; font-size:16px; } }
+  </style>
+</head>
+<body>
+  <header><strong>RustWord</strong><span>Browser editor</span><span id="status">Connecting…</span></header>
+  <main>
+    <p class="notice">Minimal text editor. Editing here replaces the document body with plain text; rich formatting, tables, charts, and diagrams are edited in the desktop app.</p>
+    <textarea id="document" aria-label="Document text" placeholder="Waiting for the host document…" disabled></textarea>
+  </main>
+  <script>
+    const editor = document.querySelector("#document");
+    const status = document.querySelector("#status");
+    const token = new URLSearchParams(location.search).get("token");
+    const socketUrl = `${location.protocol === "https:" ? "wss:" : "ws:"}//${location.host}/collab?token=${encodeURIComponent(token || "")}`;
+    const socket = new WebSocket(socketUrl);
+    let timer = 0;
+    socket.addEventListener("open", () => { status.textContent = "Connected"; editor.disabled = false; });
+    socket.addEventListener("close", () => { status.textContent = "Disconnected"; editor.disabled = true; });
+    socket.addEventListener("error", () => { status.textContent = "Connection failed"; });
+    socket.addEventListener("message", event => {
+      try {
+        const message = JSON.parse(event.data);
+        if (message.type === "document" && typeof message.text === "string" && editor.value !== message.text) {
+          const start = editor.selectionStart, end = editor.selectionEnd;
+          editor.value = message.text;
+          editor.setSelectionRange(Math.min(start, editor.value.length), Math.min(end, editor.value.length));
+        }
+      } catch { status.textContent = "Received an invalid update"; }
+    });
+    editor.addEventListener("input", () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ type: "edit", text: editor.value }));
+      }, 180);
+    });
+  </script>
+</body>
+</html>
