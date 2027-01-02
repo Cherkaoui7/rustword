@@ -560,6 +560,8 @@ pub struct DocumentProperties {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Document {
     pub paragraphs: Vec<Paragraph>,
+    #[serde(default = "default_document_theme")]
+    pub theme: String,
     #[serde(default)]
     pub page_layout: PageLayout,
     #[serde(default)]
@@ -588,10 +590,15 @@ pub struct Document {
     pub properties: DocumentProperties,
 }
 
+fn default_document_theme() -> String {
+    "Ocean Blue".to_owned()
+}
+
 impl Default for Document {
     fn default() -> Self {
         Self {
             paragraphs: vec![Paragraph::default()],
+            theme: default_document_theme(),
             page_layout: PageLayout::default(),
             header: String::new(),
             footer: String::new(),

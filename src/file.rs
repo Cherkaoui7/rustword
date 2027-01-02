@@ -10,7 +10,7 @@ use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
-use std::io::Cursor;
+use std::io::{Cursor, Read, Write};
 use std::num::NonZeroU32;
 use std::path::Path;
 
@@ -52,11 +52,22 @@ pub fn load(path: &Path) -> Result<Document, String> {
             document.sanitize();
             Ok(document)
         }
+        "docx" => {
+            let data = fs::read(path).map_err(io_error)?;
+            let mut archive = zip::ZipArchive::new(Cursor::new(data))
+                .map_err(|error| format!("This DOCX file is damaged: {error}"))?;
+            let mut part = archive
+                .by_name("word/document.xml")
+                .map_err(|_| "This DOCX file has no document body.".to_owned())?;
+            let mut xml = String::new();
+            part.read_to_string(&mut xml).map_err(io_error)?;
+            Ok(Document::from_text(&docx_text(&xml), TextStyle::default()))
+        }
         "txt" | "md" => {
             let text = fs::read_to_string(path).map_err(io_error)?;
             Ok(Document::from_text(&text, TextStyle::default()))
         }
-        _ => Err("Choose a .rwd, .rtf, .txt, or .md document.".to_string()),
+        _ => Err("Choose a .rwd, .docx, .rtf, .txt, or .md document.".to_string()),
     }
 }
 
@@ -110,6 +121,12 @@ pub fn save(path: &Path, document: &Document) -> Result<(), String> {
         .and_then(|e| e.to_str())
         .unwrap_or_default()
         .to_lowercase();
+    if extension == "docx" {
+        return fs::write(path, export_docx(document)?).map_err(io_error);
+    }
+    if extension == "pdf" {
+        return fs::write(path, export_pdf(document)?).map_err(io_error);
+    }
     let data = match extension.as_str() {
         "rwd" => serde_json::to_string_pretty(&NativeDocument {
             format: "rustword".to_string(),
@@ -120,9 +137,454 @@ pub fn save(path: &Path, document: &Document) -> Result<(), String> {
         "rtf" => export_rtf(document),
         "txt" | "md" => export_plain_text(document),
         "html" | "htm" => export_html(document),
-        _ => return Err("Use .rwd, .rtf, .txt, or .html when saving.".to_string()),
+        _ => {
+            return Err("Use .rwd, .docx, .rtf, .txt, .md, .html, or .pdf when saving.".to_string());
+        }
     };
     fs::write(path, data).map_err(io_error)
+}
+
+pub fn export_docx(document: &Document) -> Result<Vec<u8>, String> {
+    let mut body = String::new();
+    for paragraph in &document.paragraphs {
+        if paragraph.break_before == BreakBefore::Page {
+            body.push_str("<w:p><w:r><w:br w:type=\"page\"/></w:r></w:p>");
+        }
+        let alignment = match paragraph.align {
+            Align::Left => "left",
+            Align::Center => "center",
+            Align::Right => "right",
+            Align::Justify => "both",
+        };
+        body.push_str("<w:p><w:pPr>");
+        body.push_str(&format!("<w:jc w:val=\"{alignment}\"/>"));
+        if let Some(level) = paragraph.heading_level {
+            body.push_str(&format!(
+                "<w:pStyle w:val=\"Heading{}\"/>",
+                level.clamp(1, 3)
+            ));
+        }
+        let before = (paragraph.space_before.max(0.0) * 20.0) as u32;
+        let after = (paragraph.space_after.max(0.0) * 20.0) as u32;
+        let line = (paragraph.line_spacing.clamp(0.5, 4.0) * 240.0) as u32;
+        body.push_str(&format!("<w:spacing w:before=\"{before}\" w:after=\"{after}\" w:line=\"{line}\" w:lineRule=\"auto\"/>"));
+        body.push_str("</w:pPr>");
+        if paragraph.list == ListStyle::Bullet {
+            body.push_str(&docx_run("• ", &TextStyle::default()));
+        } else if paragraph.list == ListStyle::Numbered {
+            body.push_str(&docx_run("1. ", &TextStyle::default()));
+        }
+        for styled in &paragraph.chars {
+            if styled.change == Some(ChangeMark::Deleted) {
+                continue;
+            }
+            if let Some(element) = &styled.element {
+                if matches!(element, InlineElement::Table { .. }) {
+                    body.push_str("</w:p>");
+                    body.push_str(&docx_element(element));
+                    body.push_str("<w:p>");
+                } else {
+                    body.push_str(&docx_element(element));
+                }
+            } else {
+                body.push_str(&docx_run(&styled.ch.to_string(), &styled.style));
+            }
+        }
+        body.push_str("</w:p>");
+    }
+    let (page_width, page_height) = document.page_layout.dimensions_pt();
+    let page_width = (page_width * 20.0) as u32;
+    let page_height = (page_height * 20.0) as u32;
+    let margins = &document.page_layout;
+    let xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?><w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:body>{body}<w:sectPr><w:pgSz w:w=\"{page_width}\" w:h=\"{page_height}\"/><w:pgMar w:top=\"{}\" w:bottom=\"{}\" w:left=\"{}\" w:right=\"{}\"/></w:sectPr></w:body></w:document>",
+        (margins.margin_top * 20.0) as u32,
+        (margins.margin_bottom * 20.0) as u32,
+        (margins.margin_left * 20.0) as u32,
+        (margins.margin_right * 20.0) as u32,
+    );
+    let content_types = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/><Override PartName=\"/word/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml\"/></Types>";
+    let relationships = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"word/document.xml\"/><Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"word/styles.xml\"/></Relationships>";
+    let styles = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><w:styles xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\"><w:style w:type=\"paragraph\" w:default=\"1\" w:styleId=\"Normal\"><w:name w:val=\"Normal\"/></w:style><w:style w:type=\"paragraph\" w:styleId=\"Heading1\"><w:name w:val=\"heading 1\"/><w:basedOn w:val=\"Normal\"/><w:qFormat/><w:rPr><w:b/><w:sz w:val=\"32\"/></w:rPr></w:style><w:style w:type=\"paragraph\" w:styleId=\"Heading2\"><w:name w:val=\"heading 2\"/><w:basedOn w:val=\"Normal\"/><w:qFormat/><w:rPr><w:b/><w:sz w:val=\"28\"/></w:rPr></w:style><w:style w:type=\"paragraph\" w:styleId=\"Heading3\"><w:name w:val=\"heading 3\"/><w:basedOn w:val=\"Normal\"/><w:qFormat/><w:rPr><w:b/><w:sz w:val=\"26\"/></w:rPr></w:style></w:styles>";
+    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    for (name, contents) in [
+        ("[Content_Types].xml", content_types),
+        ("_rels/.rels", relationships),
+        ("word/document.xml", xml.as_str()),
+        ("word/styles.xml", styles),
+    ] {
+        writer
+            .start_file(name, options)
+            .map_err(|error| error.to_string())?;
+        writer
+            .write_all(contents.as_bytes())
+            .map_err(|error| error.to_string())?;
+    }
+    writer
+        .finish()
+        .map(|cursor| cursor.into_inner())
+        .map_err(|error| error.to_string())
+}
+
+fn docx_run(text: &str, style: &TextStyle) -> String {
+    let mut properties = format!(
+        "<w:rFonts w:ascii=\"{}\" w:hAnsi=\"{}\"/><w:sz w:val=\"{}\"/><w:color w:val=\"{:02X}{:02X}{:02X}\"/>",
+        xml_escape(style.font.name()),
+        xml_escape(style.font.name()),
+        (style.size.max(1.0) * 2.0) as u32,
+        style.color[0],
+        style.color[1],
+        style.color[2]
+    );
+    if style.bold {
+        properties.push_str("<w:b/>");
+    }
+    if style.italic {
+        properties.push_str("<w:i/>");
+    }
+    if style.underline {
+        properties.push_str("<w:u w:val=\"single\"/>");
+    }
+    if style.strikethrough {
+        properties.push_str("<w:strike/>");
+    }
+    format!(
+        "<w:r><w:rPr>{properties}</w:rPr><w:t xml:space=\"preserve\">{}</w:t></w:r>",
+        xml_escape(text)
+    )
+}
+
+fn docx_element(element: &InlineElement) -> String {
+    match element {
+        InlineElement::Table {
+            cells,
+            border_width_pt,
+            border_color,
+            ..
+        } => {
+            let border_size = (border_width_pt.clamp(0.0, 6.0) * 8.0) as u32;
+            let color = format!(
+                "{:02X}{:02X}{:02X}",
+                border_color[0], border_color[1], border_color[2]
+            );
+            let mut table = format!(
+                "<w:tbl><w:tblPr><w:tblBorders><w:top w:val=\"single\" w:sz=\"{border_size}\" w:color=\"{color}\"/><w:left w:val=\"single\" w:sz=\"{border_size}\" w:color=\"{color}\"/><w:bottom w:val=\"single\" w:sz=\"{border_size}\" w:color=\"{color}\"/><w:right w:val=\"single\" w:sz=\"{border_size}\" w:color=\"{color}\"/><w:insideH w:val=\"single\" w:sz=\"{border_size}\" w:color=\"{color}\"/><w:insideV w:val=\"single\" w:sz=\"{border_size}\" w:color=\"{color}\"/></w:tblBorders></w:tblPr>"
+            );
+            for row in cells {
+                table.push_str("<w:tr>");
+                for cell in row {
+                    table.push_str(&format!(
+                        "<w:tc><w:tcPr/><w:p>{}</w:p></w:tc>",
+                        docx_run(cell, &TextStyle::default())
+                    ));
+                }
+                table.push_str("</w:tr>");
+            }
+            table.push_str("</w:tbl>");
+            table
+        }
+        other => docx_run(&other.plain_text(), &TextStyle::default()),
+    }
+}
+
+fn xml_escape(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&quot;"),
+            '\'' => escaped.push_str("&apos;"),
+            _ => escaped.push(ch),
+        }
+    }
+    escaped
+}
+
+fn docx_text(xml: &str) -> String {
+    let mut text = String::new();
+    let mut remaining = xml;
+    let mut table_depth = 0usize;
+    while !remaining.is_empty() {
+        let Some(open) = remaining.find('<') else {
+            break;
+        };
+        remaining = &remaining[open..];
+        if remaining.starts_with("<w:t") {
+            let Some(tag_end) = remaining.find('>') else {
+                break;
+            };
+            remaining = &remaining[tag_end + 1..];
+            let Some(text_end) = remaining.find("</w:t>") else {
+                break;
+            };
+            text.push_str(&xml_unescape(&remaining[..text_end]));
+            remaining = &remaining[text_end + 6..];
+        } else if remaining.starts_with("<w:tbl>") || remaining.starts_with("<w:tbl ") {
+            table_depth += 1;
+            remaining = &remaining[remaining.find('>').unwrap_or(remaining.len()) + 1..];
+        } else if remaining.starts_with("</w:tbl>") {
+            table_depth = table_depth.saturating_sub(1);
+            remaining = &remaining[8..];
+        } else if remaining.starts_with("</w:tc>") {
+            text.push('\t');
+            remaining = &remaining[7..];
+        } else if remaining.starts_with("</w:tr>") {
+            if text.ends_with('\t') {
+                text.pop();
+            }
+            text.push('\n');
+            remaining = &remaining[7..];
+        } else if remaining.starts_with("</w:p>") {
+            if table_depth == 0 {
+                text.push('\n');
+            }
+            remaining = &remaining[6..];
+        } else if remaining.starts_with("<w:tab") {
+            text.push('\t');
+            remaining = &remaining[remaining.find('>').unwrap_or(remaining.len()) + 1..];
+        } else if remaining.starts_with("<w:br") {
+            text.push('\n');
+            remaining = &remaining[remaining.find('>').unwrap_or(remaining.len()) + 1..];
+        } else {
+            let Some(tag_end) = remaining.find('>') else {
+                break;
+            };
+            remaining = &remaining[tag_end + 1..];
+        }
+    }
+    while text.ends_with('\n') {
+        text.pop();
+    }
+    text
+}
+
+fn xml_unescape(text: &str) -> String {
+    text.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
+pub fn export_pdf(document: &Document) -> Result<Vec<u8>, String> {
+    let (page_width, page_height) = document.page_layout.dimensions_pt();
+    let left = document.page_layout.margin_left.max(24.0);
+    let right = document.page_layout.margin_right.max(24.0);
+    let top = document.page_layout.margin_top.max(24.0);
+    let bottom = document.page_layout.margin_bottom.max(24.0);
+    let font_size = 11.0f32;
+    let line_height = 15.0f32;
+    let max_chars = (((page_width - left - right) / 6.0).floor() as usize).max(20);
+    let lines_per_page = (((page_height - top - bottom) / line_height).floor() as usize).max(1);
+    let mut pages: Vec<Vec<String>> = vec![Vec::new()];
+    for paragraph in &document.paragraphs {
+        if paragraph.break_before == BreakBefore::Page && !pages.last().is_some_and(Vec::is_empty) {
+            pages.push(Vec::new());
+        }
+        let mut text = String::new();
+        for styled in &paragraph.chars {
+            if styled.change == Some(ChangeMark::Deleted) {
+                continue;
+            }
+            if let Some(element) = &styled.element {
+                text.push_str(&element.plain_text());
+            } else {
+                text.push(styled.ch);
+            }
+        }
+        if paragraph.list == ListStyle::Bullet {
+            text.insert_str(0, "• ");
+        }
+        if paragraph.list == ListStyle::Numbered {
+            text.insert_str(0, "1. ");
+        }
+        let wrapped = text
+            .split('\n')
+            .flat_map(|line| wrap_pdf_line(line, max_chars))
+            .collect::<Vec<_>>();
+        for line in wrapped {
+            if pages
+                .last()
+                .is_some_and(|page| page.len() >= lines_per_page)
+            {
+                pages.push(Vec::new());
+            }
+            pages.last_mut().unwrap().push(line);
+        }
+        if paragraph.chars.is_empty() {
+            if pages
+                .last()
+                .is_some_and(|page| page.len() >= lines_per_page)
+            {
+                pages.push(Vec::new());
+            }
+            pages.last_mut().unwrap().push(String::new());
+        }
+    }
+    if pages.is_empty() {
+        pages.push(Vec::new());
+    }
+
+    let mut objects: Vec<Vec<u8>> = Vec::new();
+    objects.push(b"<< /Type /Catalog /Pages 2 0 R >>".to_vec());
+    let kids = (0..pages.len())
+        .map(|index| format!("{} 0 R", 4 + index * 2))
+        .collect::<Vec<_>>()
+        .join(" ");
+    objects.push(format!("<< /Type /Pages /Count {} /Kids [{kids}] >>", pages.len()).into_bytes());
+    objects.push(
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Times-Roman /Encoding /WinAnsiEncoding >>"
+            .to_vec(),
+    );
+    for (page_index, lines) in pages.iter().enumerate() {
+        let mut stream = String::from("BT\n/F1 11 Tf\n");
+        let mut line_number = 0usize;
+        let mut add_line = |text: &str, size: f32, x: f32, y: f32| {
+            stream.push_str(&format!(
+                "/F1 {size:.1} Tf\n1 0 0 1 {x:.2} {y:.2} Tm\n<{}> Tj\n",
+                pdf_hex_text(text)
+            ));
+        };
+        if !document.header.is_empty() {
+            add_line(&document.header, 9.0, left, page_height - top + 14.0);
+        }
+        for line in lines {
+            let y = page_height - top - line_number as f32 * line_height;
+            add_line(line, font_size, left, y);
+            line_number += 1;
+        }
+        if !document.footer.is_empty() {
+            add_line(&document.footer, 9.0, left, bottom - 14.0);
+        }
+        if document.page_numbers {
+            add_line(
+                &format!("Page {}", page_index + 1),
+                9.0,
+                page_width - right - 42.0,
+                bottom - 14.0,
+            );
+        }
+        stream.push_str("ET\n");
+        let page_id = 4 + page_index * 2;
+        let content_id = page_id + 1;
+        objects.push(format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {page_width:.2} {page_height:.2}] /Resources << /Font << /F1 3 0 R >> >> /Contents {content_id} 0 R >>"
+        ).into_bytes());
+        objects.push(
+            format!(
+                "<< /Length {} >>\nstream\n{}endstream",
+                stream.len(),
+                stream
+            )
+            .into_bytes(),
+        );
+    }
+
+    let mut pdf = b"%PDF-1.4\n%RustWord\n".to_vec();
+    let mut offsets = Vec::with_capacity(objects.len());
+    for (index, object) in objects.iter().enumerate() {
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(format!("{} 0 obj\n", index + 1).as_bytes());
+        pdf.extend_from_slice(object);
+        pdf.extend_from_slice(b"\nendobj\n");
+    }
+    let xref_offset = pdf.len();
+    pdf.extend_from_slice(
+        format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes(),
+    );
+    for offset in offsets {
+        pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
+            objects.len() + 1
+        )
+        .as_bytes(),
+    );
+    Ok(pdf)
+}
+
+fn wrap_pdf_line(text: &str, max_chars: usize) -> Vec<String> {
+    if text.is_empty() {
+        return vec![String::new()];
+    }
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    for word in text.split_whitespace() {
+        if current.is_empty() {
+            current.push_str(word);
+        } else if current.chars().count() + 1 + word.chars().count() <= max_chars {
+            current.push(' ');
+            current.push_str(word);
+        } else {
+            lines.push(std::mem::take(&mut current));
+            if word.chars().count() <= max_chars {
+                current.push_str(word);
+            } else {
+                for chunk in word.chars().collect::<Vec<_>>().chunks(max_chars) {
+                    let part: String = chunk.iter().collect();
+                    if chunk.len() == max_chars {
+                        lines.push(part);
+                    } else {
+                        current = part;
+                    }
+                }
+            }
+        }
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines
+}
+
+fn pdf_hex_text(text: &str) -> String {
+    text.chars()
+        .map(|character| format!("{:02X}", win_ansi_byte(character)))
+        .collect()
+}
+
+fn win_ansi_byte(character: char) -> u8 {
+    match character {
+        '\u{20ac}' => 0x80,
+        '\u{201a}' => 0x82,
+        '\u{0192}' => 0x83,
+        '\u{201e}' => 0x84,
+        '\u{2026}' => 0x85,
+        '\u{2020}' => 0x86,
+        '\u{2021}' => 0x87,
+        '\u{02c6}' => 0x88,
+        '\u{2030}' => 0x89,
+        '\u{0160}' => 0x8a,
+        '\u{2039}' => 0x8b,
+        '\u{0152}' => 0x8c,
+        '\u{017d}' => 0x8e,
+        '\u{2018}' => 0x91,
+        '\u{2019}' => 0x92,
+        '\u{201c}' => 0x93,
+        '\u{201d}' => 0x94,
+        '\u{2022}' => 0x95,
+        '\u{2013}' => 0x96,
+        '\u{2014}' => 0x97,
+        '\u{02dc}' => 0x98,
+        '\u{2122}' => 0x99,
+        '\u{0161}' => 0x9a,
+        '\u{203a}' => 0x9b,
+        '\u{0153}' => 0x9c,
+        '\u{017e}' => 0x9e,
+        '\u{0178}' => 0x9f,
+        value if value.is_ascii() => value as u8,
+        value if ('\u{00a0}'..='\u{00ff}').contains(&value) => value as u8,
+        _ => b'?',
+    }
 }
 
 pub fn save_with_password(path: &Path, document: &Document, password: &str) -> Result<(), String> {
@@ -1241,6 +1703,34 @@ fn inline_element_html(element: &InlineElement) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn docx_export_is_a_valid_package_and_text_round_trips() {
+        let document = Document::from_text("Café <draft>\nSecond paragraph", TextStyle::default());
+        let bytes = export_docx(&document).unwrap();
+        let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+        let mut body = String::new();
+        archive
+            .by_name("word/document.xml")
+            .unwrap()
+            .read_to_string(&mut body)
+            .unwrap();
+        assert!(body.contains("&lt;</w:t>"));
+        assert!(body.contains("&gt;</w:t>"));
+        let imported = Document::from_text(&docx_text(&body), TextStyle::default());
+        assert_eq!(imported.plain_text(), document.plain_text());
+    }
+
+    #[test]
+    fn pdf_export_has_a_page_tree_and_keeps_common_latin_characters() {
+        let document = Document::from_text("Café — résumé", TextStyle::default());
+        let pdf = export_pdf(&document).unwrap();
+        let pdf = String::from_utf8_lossy(&pdf);
+        assert!(pdf.starts_with("%PDF-1.4"));
+        assert!(pdf.contains("/Type /Pages /Count 1"));
+        assert!(pdf.contains("<436166E920972072E973756DE9>"));
+        assert!(pdf.contains("%%EOF"));
+    }
     use crate::document::ListStyle;
 
     #[test]
@@ -1434,7 +1924,10 @@ mod tests {
         save_with_password(&path, &document, "long test password").unwrap();
         assert!(is_password_protected(&path));
         assert!(load_with_password(&path, "incorrect password").is_err());
-        assert_eq!(load_with_password(&path, "long test password").unwrap(), document);
+        assert_eq!(
+            load_with_password(&path, "long test password").unwrap(),
+            document
+        );
 
         std::fs::remove_file(path).unwrap();
     }

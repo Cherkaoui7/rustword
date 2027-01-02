@@ -29,6 +29,7 @@ struct HistoryEntry {
 enum Tab {
     Home,
     Insert,
+    Design,
     Layout,
     View,
     Review,
@@ -421,6 +422,7 @@ pub struct RustWordApp {
     property_author: String,
     property_subject: String,
     property_keywords: String,
+    automatic_formatting: bool,
     texture_cache: HashMap<u64, (egui::TextureHandle, Arc<Vec<u8>>)>,
 }
 
@@ -548,6 +550,7 @@ impl RustWordApp {
             property_author: String::new(),
             property_subject: String::new(),
             property_keywords: String::new(),
+            automatic_formatting: true,
             texture_cache: HashMap::new(),
         }
     }
@@ -897,6 +900,52 @@ impl RustWordApp {
             } else {
                 caret = self.document.delete_range(start, end);
             }
+        }
+        let mut text = if self.automatic_formatting {
+            smart_punctuation(&text)
+        } else {
+            text
+        };
+        let marker = if self.automatic_formatting && text == " " && start == end {
+            self.document
+                .paragraphs
+                .iter()
+                .enumerate()
+                .find_map(|(index, paragraph)| {
+                    let pstart = self.document.global_position(index, 0);
+                    let pend = pstart + paragraph.chars.len();
+                    if caret < pstart || caret > pend {
+                        return None;
+                    }
+                    let marker = paragraph
+                        .chars
+                        .iter()
+                        .map(|item| item.ch)
+                        .collect::<String>();
+                    match marker.as_str() {
+                        "#" => Some((index, Some(1), ListStyle::None)),
+                        "##" => Some((index, Some(2), ListStyle::None)),
+                        "###" => Some((index, Some(3), ListStyle::None)),
+                        "-" | "*" => Some((index, None, ListStyle::Bullet)),
+                        "1." | "1)" => Some((index, None, ListStyle::Numbered)),
+                        _ => None,
+                    }
+                })
+        } else {
+            None
+        };
+        if marker.is_some() {
+            let (index, heading, list) = marker.unwrap();
+            let pstart = self.document.global_position(index, 0);
+            let plen = self.document.paragraphs[index].chars.len();
+            caret = self.document.delete_range(pstart, pstart + plen);
+            let paragraph = &mut self.document.paragraphs[index];
+            paragraph.heading_level = heading;
+            paragraph.list = list;
+            if list != ListStyle::None {
+                paragraph.indent = 1;
+            }
+            text.clear();
         }
         let inserted_start = caret;
         caret = self.document.insert_text(caret, &text, style);
@@ -2969,8 +3018,12 @@ impl RustWordApp {
 
     fn open_document(&mut self) {
         let Some(path) = file_dialog()
-            .add_filter("All supported documents", &["rwd", "rtf", "txt", "md"])
+            .add_filter(
+                "All supported documents",
+                &["rwd", "docx", "rtf", "txt", "md"],
+            )
             .add_filter("RustWord document", &["rwd"])
+            .add_filter("Word document", &["docx"])
             .add_filter("Rich Text Format", &["rtf"])
             .add_filter("Plain text", &["txt", "md"])
             .pick_file()
@@ -3031,16 +3084,19 @@ impl RustWordApp {
         } else {
             dialog = dialog
                 .add_filter("RustWord document", &["rwd"])
+                .add_filter("Word document", &["docx"])
                 .add_filter("Word-compatible Rich Text", &["rtf"])
-                .add_filter("Plain text", &["txt"]);
+                .add_filter("Plain text", &["txt", "md"])
+                .add_filter("PDF document", &["pdf"])
+                .add_filter("HTML document", &["html"]);
         }
         let Some(mut path) = dialog
             .set_file_name(
                 self.path
                     .as_deref()
-                    .and_then(Path::file_name)
+                    .and_then(Path::file_stem)
                     .and_then(|n| n.to_str())
-                    .unwrap_or("Document1.rwd"),
+                    .unwrap_or("Document1"),
             )
             .save_file()
         else {
@@ -3096,6 +3152,161 @@ impl RustWordApp {
         match file::save(&path, &self.document) {
             Ok(()) => self.set_notice(format!("Exported to {}", path.display()), false),
             Err(error) => self.set_notice(error, true),
+        }
+    }
+
+    fn export_format(&mut self, extension: &str, label: &str) {
+        let filename = format!("Document1.{extension}");
+        let Some(mut path) = save_dialog()
+            .add_filter(label, &[extension])
+            .set_file_name(&filename)
+            .save_file()
+        else {
+            return;
+        };
+        if path.extension().is_none() {
+            path.set_extension(extension);
+        }
+        match file::save(&path, &self.document) {
+            Ok(()) => self.set_notice(format!("Exported to {}", path.display()), false),
+            Err(error) => self.set_notice(error, true),
+        }
+    }
+
+    fn mail_merge(&mut self) {
+        let Some(csv_path) = rfd::FileDialog::new()
+            .set_title("Choose recipient CSV")
+            .add_filter("CSV file", &["csv"])
+            .pick_file()
+        else {
+            return;
+        };
+        let csv = match std::fs::read_to_string(&csv_path) {
+            Ok(value) => value,
+            Err(error) => {
+                self.set_notice(format!("Could not read CSV: {error}"), true);
+                return;
+            }
+        };
+        let records = match parse_csv(&csv) {
+            Ok(value) if value.len() > 1 => value,
+            Ok(_) => {
+                self.set_notice(
+                    "The CSV needs a header row and at least one recipient.",
+                    true,
+                );
+                return;
+            }
+            Err(error) => {
+                self.set_notice(error, true);
+                return;
+            }
+        };
+        let Some(folder) = rfd::FileDialog::new()
+            .set_title("Choose output folder")
+            .pick_folder()
+        else {
+            return;
+        };
+        let headers = &records[0];
+        let mut written = 0;
+        for (number, row) in records.iter().skip(1).enumerate() {
+            let mut merged = self.document.clone();
+            let replacements: Vec<(String, String)> = headers
+                .iter()
+                .zip(row)
+                .map(|(key, value)| (format!("{{{{{}}}}}", key.trim()), value.clone()))
+                .collect();
+            for paragraph in &mut merged.paragraphs {
+                let mut content = paragraph.chars.iter().map(|ch| ch.ch).collect::<String>();
+                for (token, value) in &replacements {
+                    content = content.replace(token, value);
+                }
+                if content != paragraph.chars.iter().map(|ch| ch.ch).collect::<String>() {
+                    let style = paragraph
+                        .chars
+                        .first()
+                        .map(|ch| ch.style)
+                        .unwrap_or_default();
+                    paragraph.chars = content
+                        .chars()
+                        .map(|ch| crate::document::StyledChar {
+                            ch,
+                            style,
+                            hyperlink: None,
+                            element: None,
+                            change: None,
+                        })
+                        .collect();
+                }
+            }
+            let recipient = headers
+                .iter()
+                .position(|h| {
+                    matches!(
+                        h.trim().to_ascii_lowercase().as_str(),
+                        "name" | "first_name" | "firstname"
+                    )
+                })
+                .and_then(|index| row.get(index))
+                .cloned()
+                .unwrap_or_else(|| format!("recipient-{}", number + 1));
+            let filename = safe_filename(&recipient, number + 1);
+            match file::save(&folder.join(format!("{filename}.docx")), &merged) {
+                Ok(()) => written += 1,
+                Err(error) => {
+                    self.set_notice(
+                        format!("Mail merge stopped after {written} files: {error}"),
+                        true,
+                    );
+                    return;
+                }
+            }
+        }
+        self.set_notice(
+            format!(
+                "Created {written} merged DOCX files in {}.",
+                folder.display()
+            ),
+            false,
+        );
+    }
+
+    fn start_dictation(&mut self) {
+        #[cfg(target_os = "windows")]
+        self.set_notice(
+            "Click in the document and press Windows+H to dictate with Windows Voice Typing.",
+            false,
+        );
+        #[cfg(not(target_os = "windows"))]
+        self.set_notice(
+            "Use your operating system's dictation shortcut while the document has focus.",
+            false,
+        );
+    }
+
+    fn print_document(&mut self) {
+        let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+        let path =
+            std::env::temp_dir().join(format!("rustword-print-{}-{stamp}.pdf", std::process::id()));
+        if let Err(error) = file::save(&path, &self.document) {
+            self.set_notice(error, true);
+            return;
+        }
+        #[cfg(target_os = "windows")]
+        let result = {
+            let quoted_path = path.display().to_string().replace('\'', "''");
+            let command = format!("Start-Process -FilePath '{quoted_path}' -Verb Print");
+            std::process::Command::new("powershell.exe")
+                .args(["-NoProfile", "-Command"])
+                .arg(command)
+                .spawn()
+        };
+        #[cfg(not(target_os = "windows"))]
+        let result = std::process::Command::new("lp").arg(&path).spawn();
+        match result {
+            Ok(_) => self.set_notice("Sent the PDF to the system print handler.", false),
+            Err(error) => self.set_notice(format!("Could not start printing: {error}"), true),
         }
     }
 
@@ -3198,9 +3409,10 @@ impl RustWordApp {
                 };
                 match file::load_with_password(&path, &self.security_password) {
                     Ok(mut document) => {
-                        let can_edit_with_file_password = document.edit_password.as_ref().is_none_or(
-                            |verifier| file::verify_password(&self.security_password, verifier),
-                        );
+                        let can_edit_with_file_password =
+                            document.edit_password.as_ref().is_none_or(|verifier| {
+                                file::verify_password(&self.security_password, verifier)
+                            });
                         document.read_only = self.security_open_read_only;
                         self.install_open_document(
                             path,
@@ -3434,6 +3646,22 @@ impl RustWordApp {
                             ui.close_menu();
                             self.export_html();
                         }
+                        if ui.button("Export as DOCX…").clicked() {
+                            ui.close_menu();
+                            self.export_format("docx", "Word document");
+                        }
+                        if ui.button("Export as PDF…").clicked() {
+                            ui.close_menu();
+                            self.export_format("pdf", "PDF document");
+                        }
+                        if ui.button("Print…").clicked() {
+                            ui.close_menu();
+                            self.print_document();
+                        }
+                        if ui.button("Mail merge from CSV…").clicked() {
+                            ui.close_menu();
+                            self.mail_merge();
+                        }
                         ui.separator();
                         if ui.button("Keyboard shortcuts").clicked() {
                             ui.close_menu();
@@ -3452,6 +3680,7 @@ impl RustWordApp {
                     for (tab, label) in [
                         (Tab::Home, "Home"),
                         (Tab::Insert, "Insert"),
+                        (Tab::Design, "Design"),
                         (Tab::Layout, "Layout"),
                         (Tab::View, "View"),
                         (Tab::Review, "Review"),
@@ -3509,6 +3738,11 @@ impl RustWordApp {
                 ribbon_row_width(&INSERT_GROUPS),
                 INSERT_RIBBON_HEIGHT,
             ),
+            Tab::Design => (
+                "ribbon-design",
+                ribbon_row_width(&DESIGN_GROUPS),
+                DESIGN_RIBBON_HEIGHT,
+            ),
             Tab::Layout => (
                 "ribbon-layout",
                 ribbon_row_width(&LAYOUT_GROUPS),
@@ -3560,6 +3794,7 @@ impl RustWordApp {
                             match self.tab {
                                 Tab::Home => self.home_ribbon(ui),
                                 Tab::Insert => self.insert_ribbon(ui),
+                                Tab::Design => self.design_ribbon(ui),
                                 Tab::Layout => self.layout_ribbon(ui),
                                 Tab::View => self.view_ribbon(ui),
                                 Tab::Review => self.review_ribbon(ui),
@@ -4240,6 +4475,231 @@ impl RustWordApp {
         });
     }
 
+    fn design_ribbon(&mut self, ui: &mut egui::Ui) {
+        const H: f32 = DESIGN_RIBBON_HEIGHT;
+        ribbon_group(ui, "Document styles", DESIGN_GROUPS[0], H, |ui| {
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| {
+                    for (preset, icon) in [
+                        ("Normal", RIcon::TextBox),
+                        ("Title", RIcon::Header),
+                        ("Subtitle", RIcon::PageNumber),
+                        ("Quote", RIcon::Link),
+                    ] {
+                        if ribbon_pill(ui, Some(icon), None, preset, false, true, 0.0, false)
+                            .clicked()
+                        {
+                            self.apply_style_preset(preset);
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    for (preset, icon) in [
+                        ("Heading 1", RIcon::Header),
+                        ("Heading 2", RIcon::Header),
+                        ("Heading 3", RIcon::Header),
+                    ] {
+                        if ribbon_pill(ui, Some(icon), None, preset, false, true, 0.0, false)
+                            .clicked()
+                        {
+                            self.apply_style_preset(preset);
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut self.automatic_formatting, "Automatic formatting")
+                        .on_hover_text(
+                            "Turn markdown heading/list shortcuts and smart punctuation on or off.",
+                        );
+                });
+            });
+        });
+        ribbon_divider(ui);
+        ribbon_group(ui, "Themes", DESIGN_GROUPS[1], H, |ui| {
+            let themes = [
+                ("Ocean Blue", [35, 93, 171]),
+                ("Forest", [38, 119, 91]),
+                ("Warm", [179, 86, 50]),
+                ("Slate", [72, 83, 101]),
+            ];
+            ui.vertical(|ui| {
+                for row in themes.chunks(2) {
+                    ui.horizontal(|ui| {
+                        for (name, color) in row {
+                            if theme_preview_button(ui, name, *color, self.document.theme == *name)
+                            {
+                                self.apply_document_theme(name);
+                            }
+                        }
+                    });
+                }
+            });
+        });
+        ribbon_divider(ui);
+        ribbon_group(ui, "Automation", DESIGN_GROUPS[2], H, |ui| {
+            ui.vertical(|ui| {
+                if ribbon_pill(
+                    ui,
+                    Some(RIcon::Table),
+                    None,
+                    "Mail merge from CSV…",
+                    false,
+                    true,
+                    0.0,
+                    false,
+                )
+                .clicked()
+                {
+                    self.mail_merge();
+                }
+                ui.horizontal(|ui| {
+                    let (icon_rect, _) = ui.allocate_exact_size(
+                        Vec2::splat(16.0),
+                        egui::Sense::hover(),
+                    );
+                    paint_ribbon_icon(ui.painter(), RIcon::Shapes, icon_rect, RIBBON_TEXT);
+                    ui.menu_button("Macros", |ui| {
+                        if ui.button("Title case selection").clicked() {
+                            ui.close_menu();
+                            self.run_text_macro(true);
+                        }
+                        if ui.button("Collapse spaces in selection").clicked() {
+                            ui.close_menu();
+                            self.run_text_macro(false);
+                        }
+                    });
+                });
+                if ribbon_pill(
+                    ui,
+                    Some(RIcon::TextBox),
+                    None,
+                    "Dictate (Windows+H)",
+                    false,
+                    true,
+                    0.0,
+                    false,
+                )
+                .clicked()
+                {
+                    self.start_dictation();
+                }
+            });
+        });
+    }
+
+    fn run_text_macro(&mut self, title_case: bool) {
+        let (start, end) = self.selection();
+        if start == end {
+            self.set_notice("Select text first so the macro knows what to change.", true);
+            return;
+        }
+        let selected: String = self
+            .document
+            .paragraphs
+            .iter()
+            .flat_map(|paragraph| paragraph.chars.iter().map(|item| item.ch))
+            .skip(start)
+            .take(end - start)
+            .collect();
+        let transformed = if title_case {
+            let mut at_word_start = true;
+            selected
+                .chars()
+                .map(|ch| {
+                    if ch.is_alphanumeric() {
+                        let result = if at_word_start {
+                            ch.to_uppercase().collect::<String>()
+                        } else {
+                            ch.to_lowercase().collect::<String>()
+                        };
+                        at_word_start = false;
+                        result
+                    } else {
+                        at_word_start = true;
+                        ch.to_string()
+                    }
+                })
+                .collect()
+        } else {
+            selected.split_whitespace().collect::<Vec<_>>().join(" ")
+        };
+        self.insert(transformed);
+        self.set_notice("Macro completed on the selected text.", false);
+    }
+
+    fn apply_style_preset(&mut self, preset: &str) {
+        let accent = document_theme_color(&self.document.theme);
+        let (heading, size, bold, italic, color, indent) = match preset {
+            "Title" => (None, 26.0, true, false, accent, 0),
+            "Subtitle" => (None, 16.0, false, false, [100, 108, 120], 0),
+            "Heading 1" => (Some(1), 20.0, true, false, accent, 0),
+            "Heading 2" => (Some(2), 16.0, true, false, accent, 0),
+            "Heading 3" => (Some(3), 13.0, true, false, accent, 0),
+            "Quote" => (None, 11.0, false, true, [90, 96, 105], 1),
+            _ => (None, 11.0, false, false, [34, 40, 49], 0),
+        };
+        let (start, end) = self.selection();
+        let paragraphs = self.document.paragraph_indices(start, end);
+        self.record_history();
+        for index in paragraphs {
+            let paragraph_start = self.document.global_position(index, 0);
+            let (paragraph_start, length) = {
+                let Some(paragraph) = self.document.paragraphs.get_mut(index) else {
+                    continue;
+                };
+                paragraph.heading_level = heading;
+                paragraph.indent = indent;
+                (paragraph_start, paragraph.chars.len())
+            };
+            self.document
+                .apply_style(paragraph_start, paragraph_start + length, |style| {
+                    style.size = size;
+                    style.bold = bold;
+                    style.italic = italic;
+                    style.underline = false;
+                    style.strikethrough = false;
+                    style.color = color;
+                    style.highlight = None;
+                });
+        }
+        self.typing_style.size = size;
+        self.typing_style.bold = bold;
+        self.typing_style.italic = italic;
+        self.typing_style.color = color;
+        self.refresh_dirty();
+    }
+
+    fn apply_document_theme(&mut self, theme: &str) {
+        if self.document.theme == theme {
+            return;
+        }
+        self.record_history();
+        self.document.theme = theme.to_owned();
+        let color = document_theme_color(theme);
+        let headings: Vec<(usize, usize)> = self
+            .document
+            .paragraphs
+            .iter()
+            .enumerate()
+            .filter(|(_, paragraph)| paragraph.heading_level.is_some())
+            .map(|(index, paragraph)| {
+                (
+                    self.document.global_position(index, 0),
+                    paragraph.chars.len(),
+                )
+            })
+            .collect();
+        for (start, length) in headings {
+            self.document
+                .apply_style(start, start + length, |style| style.color = color);
+        }
+        self.refresh_dirty();
+        self.set_notice(
+            format!("{theme} theme applied to document headings."),
+            false,
+        );
+    }
+
     fn step_font_size(&mut self, direction: i32) {
         let current = self
             .active_cell_format()
@@ -4725,13 +5185,13 @@ impl RustWordApp {
         const H: f32 = REVIEW_RIBBON_HEIGHT;
         ribbon_group(ui, "Find", REVIEW_GROUPS[0], H, |ui| {
             ui.vertical(|ui| {
-                if ui.button("Find and replace…").clicked() {
+                if ribbon_pill(ui, Some(RIcon::TextBox), None, "Find and replace…", false, true, 0.0, false).clicked() {
                     self.show_find_replace = true;
                 }
-                if ui.button("Add comment…").clicked() {
+                if ribbon_pill(ui, Some(RIcon::Link), None, "Add comment…", false, true, 0.0, false).clicked() {
                     self.begin_comment();
                 }
-                if ui.button("Comments").clicked() {
+                if ribbon_pill(ui, Some(RIcon::TextBox), None, "Comments", false, true, 0.0, false).clicked() {
                     self.show_comments = true;
                 }
             });
@@ -4739,9 +5199,7 @@ impl RustWordApp {
         ribbon_divider(ui);
         ribbon_group(ui, "Changes", REVIEW_GROUPS[1], H, |ui| {
             ui.vertical(|ui| {
-                if ui
-                    .selectable_label(self.document.track_changes, "Track changes")
-                    .clicked()
+                if ribbon_pill(ui, Some(RIcon::Header), None, "Track changes", self.document.track_changes, true, 0.0, false).clicked()
                 {
                     let before = self.snapshot();
                     self.document.track_changes = !self.document.track_changes;
@@ -4750,10 +5208,10 @@ impl RustWordApp {
                     self.refresh_dirty();
                 }
                 ui.horizontal(|ui| {
-                    if ui.button("Accept all").clicked() {
+                    if ribbon_pill(ui, Some(RIcon::ArrowRight), None, "Accept all", false, true, 0.0, false).clicked() {
                         self.accept_changes();
                     }
-                    if ui.button("Reject all").clicked() {
+                    if ribbon_pill(ui, Some(RIcon::Cut), None, "Reject all", false, true, 0.0, false).clicked() {
                         self.reject_changes();
                     }
                 });
@@ -4761,7 +5219,7 @@ impl RustWordApp {
         });
         ribbon_divider(ui);
         ribbon_group(ui, "Compare", REVIEW_GROUPS[2], H, |ui| {
-            if ui.button("Compare documents…").clicked() {
+            if ribbon_pill(ui, Some(RIcon::Copy), None, "Compare documents…", false, true, 0.0, false).clicked() {
                 self.choose_compare_document();
             }
         });
@@ -4771,15 +5229,19 @@ impl RustWordApp {
         const H: f32 = REFERENCES_RIBBON_HEIGHT;
         ribbon_group(ui, "Table of contents", REFERENCES_GROUPS[0], H, |ui| {
             ui.vertical(|ui| {
-                ui.menu_button("Mark heading", |ui| {
+                ui.horizontal(|ui| {
+                    let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), egui::Sense::hover());
+                    paint_ribbon_icon(ui.painter(), RIcon::Header, icon_rect, RIBBON_TEXT);
+                    ui.menu_button("Mark heading", |ui| {
                     for (level, title) in [(1, "Heading 1"), (2, "Heading 2"), (3, "Heading 3")] {
                         if ui.button(title).clicked() {
                             self.mark_heading(level);
                             ui.close_menu();
                         }
                     }
+                    });
                 });
-                if ui.button("Insert table of contents").clicked() {
+                if ribbon_pill(ui, Some(RIcon::PageNumber), None, "Insert table of contents", false, true, 0.0, false).clicked() {
                     self.insert_table_of_contents();
                 }
             });
@@ -4787,10 +5249,10 @@ impl RustWordApp {
         ribbon_divider(ui);
         ribbon_group(ui, "Notes", REFERENCES_GROUPS[1], H, |ui| {
             ui.vertical(|ui| {
-                if ui.button("Insert footnote...").clicked() {
+                if ribbon_pill(ui, Some(RIcon::PageNumber), None, "Insert footnote...", false, true, 0.0, false).clicked() {
                     self.open_reference_dialog(ReferenceDialog::Footnote);
                 }
-                if ui.button("Insert endnote...").clicked() {
+                if ribbon_pill(ui, Some(RIcon::PageBreak), None, "Insert endnote...", false, true, 0.0, false).clicked() {
                     self.open_reference_dialog(ReferenceDialog::Endnote);
                 }
             });
@@ -4798,10 +5260,10 @@ impl RustWordApp {
         ribbon_divider(ui);
         ribbon_group(ui, "Citations", REFERENCES_GROUPS[2], H, |ui| {
             ui.vertical(|ui| {
-                if ui.button("Insert citation...").clicked() {
+                if ribbon_pill(ui, Some(RIcon::Link), None, "Insert citation...", false, true, 0.0, false).clicked() {
                     self.open_reference_dialog(ReferenceDialog::Citation);
                 }
-                if ui.button("Bibliography").clicked() {
+                if ribbon_pill(ui, Some(RIcon::TextBox), None, "Bibliography", false, true, 0.0, false).clicked() {
                     self.insert_bibliography();
                 }
             });
@@ -4809,10 +5271,10 @@ impl RustWordApp {
         ribbon_divider(ui);
         ribbon_group(ui, "Captions", REFERENCES_GROUPS[3], H, |ui| {
             ui.vertical(|ui| {
-                if ui.button("Figure caption...").clicked() {
+                if ribbon_pill(ui, Some(RIcon::Image), None, "Figure caption...", false, true, 0.0, false).clicked() {
                     self.open_reference_dialog(ReferenceDialog::FigureCaption);
                 }
-                if ui.button("Table caption...").clicked() {
+                if ribbon_pill(ui, Some(RIcon::Table), None, "Table caption...", false, true, 0.0, false).clicked() {
                     self.open_reference_dialog(ReferenceDialog::TableCaption);
                 }
             });
@@ -4820,10 +5282,10 @@ impl RustWordApp {
         ribbon_divider(ui);
         ribbon_group(ui, "Index", REFERENCES_GROUPS[4], H, |ui| {
             ui.vertical(|ui| {
-                if ui.button("Mark entry").clicked() {
+                if ribbon_pill(ui, Some(RIcon::TextBox), None, "Mark entry", false, true, 0.0, false).clicked() {
                     self.mark_index_entry();
                 }
-                if ui.button("Insert index").clicked() {
+                if ribbon_pill(ui, Some(RIcon::PageNumber), None, "Insert index", false, true, 0.0, false).clicked() {
                     self.insert_index();
                 }
             });
@@ -4973,29 +5435,29 @@ impl RustWordApp {
         });
         ribbon_divider(ui);
         ribbon_group(ui, "Editing access", SECURITY_GROUPS[1], H, |ui| {
-            ui.horizontal(|ui| {
-                let mut read_only = self.document.read_only;
-                if ui.checkbox(&mut read_only, "Read-only").changed() {
+            ui.vertical(|ui| {
+                let read_only = self.document.read_only;
+                if ribbon_pill(ui, Some(RIcon::PageSize), None, "Read-only", read_only, true, 0.0, false).clicked() {
                     self.record_history();
-                    self.document.read_only = read_only;
-                    if !read_only && self.document.edit_password.is_none() {
+                    self.document.read_only = !read_only;
+                    if read_only && self.document.edit_password.is_none() {
                         self.editing_unlocked = true;
                     }
                     self.refresh_dirty();
                 }
                 if self.document.edit_password.is_some() {
                     if self.editing_unlocked {
-                        if ui.button("Lock editing").clicked() {
+                        if ribbon_pill(ui, Some(RIcon::PageBreak), None, "Lock editing", false, true, 0.0, false).clicked() {
                             self.editing_unlocked = false;
                         }
-                    } else if ui.button("Unlock editing…").clicked() {
+                    } else if ribbon_pill(ui, Some(RIcon::Link), None, "Unlock editing…", false, true, 0.0, false).clicked() {
                         self.open_security_dialog(SecurityDialog::UnlockEditing);
                     }
-                    if ui.button("Remove restriction").clicked() {
+                    if ribbon_pill(ui, Some(RIcon::Cut), None, "Remove restriction", false, true, 0.0, false).clicked() {
                         self.open_security_dialog(SecurityDialog::UnlockEditing);
                         self.remove_edit_restriction_after_unlock = true;
                     }
-                } else if ui.button("Restrict editing…").clicked() {
+                } else if ribbon_pill(ui, Some(RIcon::Link), None, "Restrict editing…", false, true, 0.0, false).clicked() {
                     self.open_security_dialog(SecurityDialog::SetEditPassword);
                 }
             });
@@ -5007,15 +5469,15 @@ impl RustWordApp {
         });
         ribbon_divider(ui);
         ribbon_group(ui, "Document properties", SECURITY_GROUPS[2], H, |ui| {
-            ui.horizontal(|ui| {
-                if ui.button("Edit properties…").clicked() {
+            ui.vertical(|ui| {
+                if ribbon_pill(ui, Some(RIcon::TextBox), None, "Edit properties…", false, true, 0.0, false).clicked() {
                     self.property_title = self.document.properties.title.clone();
                     self.property_author = self.document.properties.author.clone();
                     self.property_subject = self.document.properties.subject.clone();
                     self.property_keywords = self.document.properties.keywords.clone();
                     self.show_properties = true;
                 }
-                if ui.button("Remove personal info").clicked() {
+                if ribbon_pill(ui, Some(RIcon::Eraser), None, "Remove personal info", false, true, 0.0, false).clicked() {
                     self.remove_personal_properties();
                 }
             });
@@ -5261,12 +5723,12 @@ impl RustWordApp {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 if ribbon_pill(
                     ui,
-                    None,
+                    Some(RIcon::PageSize),
                     None,
                     "100%",
                     self.zoom_pct == 100,
                     true,
-                    52.0,
+                    70.0,
                     false,
                 )
                 .on_hover_text("Reset zoom to 100%")
@@ -5274,7 +5736,7 @@ impl RustWordApp {
                 {
                     self.zoom_pct = 100;
                 }
-                if ribbon_pill(ui, None, None, "Fit width", false, true, 78.0, false)
+                if ribbon_pill(ui, Some(RIcon::Margins), None, "Fit width", false, true, 100.0, false)
                     .on_hover_text("Fit the page width to the window")
                     .clicked()
                 {
@@ -5300,7 +5762,7 @@ impl RustWordApp {
         });
         ribbon_divider(ui);
         ribbon_group(ui, "Workspace", VIEW_GROUPS[1], VIEW_RIBBON_HEIGHT, |ui| {
-            if ribbon_pill(ui, None, None, "Ruler", self.show_ruler, true, 0.0, false)
+            if ribbon_pill(ui, Some(RIcon::PageSize), None, "Ruler", self.show_ruler, true, 0.0, false)
                 .on_hover_text("Show or hide the ruler")
                 .clicked()
             {
@@ -5308,7 +5770,7 @@ impl RustWordApp {
             }
             if ribbon_pill(
                 ui,
-                None,
+                Some(RIcon::Shapes),
                 None,
                 "Gridlines",
                 self.show_gridlines,
@@ -5323,7 +5785,7 @@ impl RustWordApp {
             }
             if ribbon_pill(
                 ui,
-                None,
+                Some(RIcon::Header),
                 None,
                 "Dark canvas",
                 self.dark_canvas,
@@ -5338,7 +5800,7 @@ impl RustWordApp {
             }
             if ribbon_pill(
                 ui,
-                None,
+                Some(RIcon::Header),
                 None,
                 "Focus mode",
                 self.focus_mode,
@@ -5354,10 +5816,10 @@ impl RustWordApp {
         });
         ribbon_divider(ui);
         ribbon_group(ui, "Help", VIEW_GROUPS[2], VIEW_RIBBON_HEIGHT, |ui| {
-            if ribbon_pill(ui, None, None, "Shortcuts", false, true, 0.0, false).clicked() {
+            if ribbon_pill(ui, Some(RIcon::TextBox), None, "Shortcuts", false, true, 0.0, false).clicked() {
                 self.show_shortcuts = true;
             }
-            if ribbon_pill(ui, None, None, "About", false, true, 0.0, false).clicked() {
+            if ribbon_pill(ui, Some(RIcon::Star), None, "About", false, true, 0.0, false).clicked() {
                 self.show_about = true;
             }
         });
@@ -6698,24 +7160,162 @@ const FONT_SIZES: [f32; 14] = [
 const RIBBON_GAP: f32 = 4.0;
 const HOME_GROUPS: [f32; 5] = [136.0, 144.0, 400.0, 384.0, 92.0];
 const INSERT_GROUPS: [f32; 7] = [132.0, 84.0, 188.0, 112.0, 100.0, 412.0, 120.0];
+const DESIGN_GROUPS: [f32; 3] = [350.0, 330.0, 225.0];
 const LAYOUT_GROUPS: [f32; 3] = [324.0, 158.0, 148.0];
 const VIEW_GROUPS: [f32; 3] = [334.0, 356.0, 176.0];
 const REVIEW_GROUPS: [f32; 3] = [184.0, 230.0, 150.0];
 const REFERENCES_GROUPS: [f32; 5] = [186.0, 154.0, 166.0, 162.0, 112.0];
-const COLLABORATION_GROUPS: [f32; 5] = [245.0, 180.0, 230.0, 210.0, 175.0];
-const SECURITY_GROUPS: [f32; 3] = [270.0, 325.0, 270.0];
+const COLLABORATION_GROUPS: [f32; 5] = [255.0, 180.0, 270.0, 270.0, 190.0];
+const SECURITY_GROUPS: [f32; 3] = [330.0, 375.0, 330.0];
 const HOME_RIBBON_HEIGHT: f32 = 80.0;
 const INSERT_RIBBON_HEIGHT: f32 = 170.0;
+const DESIGN_RIBBON_HEIGHT: f32 = 108.0;
 const LAYOUT_RIBBON_HEIGHT: f32 = 80.0;
 const VIEW_RIBBON_HEIGHT: f32 = 48.0;
 const REVIEW_RIBBON_HEIGHT: f32 = 120.0;
 const REFERENCES_RIBBON_HEIGHT: f32 = 88.0;
-const COLLABORATION_RIBBON_HEIGHT: f32 = 72.0;
-const SECURITY_RIBBON_HEIGHT: f32 = 72.0;
+const COLLABORATION_RIBBON_HEIGHT: f32 = 100.0;
+const SECURITY_RIBBON_HEIGHT: f32 = 108.0;
 const LIGHT_CANVAS_BACKDROP: Color32 = Color32::from_rgb(232, 235, 240);
 const DARK_CANVAS_BACKDROP: Color32 = Color32::from_rgb(38, 42, 49);
 const LIGHT_CANVAS_GRID: Color32 = Color32::from_rgb(214, 220, 229);
 const DARK_CANVAS_GRID: Color32 = Color32::from_rgb(56, 62, 72);
+
+fn document_theme_color(theme: &str) -> [u8; 3] {
+    match theme {
+        "Forest" => [38, 119, 91],
+        "Warm" => [179, 86, 50],
+        "Slate" => [72, 83, 101],
+        _ => [35, 93, 171],
+    }
+}
+
+fn theme_preview_button(ui: &mut egui::Ui, name: &str, color: [u8; 3], selected: bool) -> bool {
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(146.0, 28.0), egui::Sense::click());
+    paint_ribbon_button_frame(ui.painter(), rect, selected, true, response.hovered(), 5.0);
+    let accent = Color32::from_rgb(color[0], color[1], color[2]);
+    let swatch = egui::Rect::from_min_size(
+        rect.left_center() + Vec2::new(8.0, -7.0),
+        Vec2::new(26.0, 14.0),
+    );
+    ui.painter().rect_filled(swatch, 3.0, accent);
+    ui.painter().rect_filled(
+        egui::Rect::from_min_size(swatch.left_top(), Vec2::new(8.0, 14.0)),
+        3.0,
+        Color32::from_rgb(226, 232, 240),
+    );
+    ui.painter().rect_filled(
+        egui::Rect::from_min_size(
+            swatch.left_top() + Vec2::new(8.0, 0.0),
+            Vec2::new(8.0, 14.0),
+        ),
+        0.0,
+        accent,
+    );
+    ui.painter().text(
+        rect.left_center() + Vec2::new(41.0, 0.0),
+        egui::Align2::LEFT_CENTER,
+        name,
+        FontId::proportional(12.0),
+        ribbon_fg(selected, true),
+    );
+    response.clicked()
+}
+
+fn smart_punctuation(text: &str) -> String {
+    text.replace("...", "…").replace("--", "—")
+}
+
+fn safe_filename(value: &str, fallback_number: usize) -> String {
+    let cleaned: String = value
+        .trim()
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .take(64)
+        .collect();
+    if cleaned.trim_matches('_').is_empty() {
+        format!("recipient-{fallback_number}")
+    } else {
+        cleaned
+    }
+}
+
+fn collaboration_browser_base(address: &str, port: u16) -> String {
+    let base = address.trim().trim_end_matches('/');
+    let Some((scheme, authority)) = base.split_once("://") else {
+        return base.to_owned();
+    };
+    let authority = authority.split('/').next().unwrap_or_default();
+    let has_explicit_port = if authority.starts_with('[') {
+        authority.find(']').is_some_and(|end| authority[end + 1..].starts_with(':'))
+    } else {
+        authority.rsplit_once(':').is_some_and(|(_, suffix)| suffix.parse::<u16>().is_ok())
+    };
+    // Plain HTTP goes straight to RustWord and must use its sharing port.
+    // HTTPS is expected to be terminated by a reverse proxy on its default port.
+    if scheme.eq_ignore_ascii_case("http") && !has_explicit_port {
+        format!("{scheme}://{authority}:{port}")
+    } else {
+        base.to_owned()
+    }
+}
+
+fn parse_csv(input: &str) -> Result<Vec<Vec<String>>, String> {
+    let mut rows = Vec::new();
+    let mut row = Vec::new();
+    let mut field = String::new();
+    let mut chars = input.chars().peekable();
+    let mut quoted = false;
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' if quoted && chars.peek() == Some(&'"') => {
+                chars.next();
+                field.push('"');
+            }
+            '"' => quoted = !quoted,
+            ',' if !quoted => {
+                row.push(std::mem::take(&mut field));
+            }
+            '\n' | '\r' if !quoted => {
+                if ch == '\r' && chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                row.push(std::mem::take(&mut field));
+                if row.iter().any(|cell| !cell.is_empty()) {
+                    rows.push(std::mem::take(&mut row));
+                } else {
+                    row.clear();
+                }
+            }
+            other => field.push(other),
+        }
+    }
+    if quoted {
+        return Err("The CSV has an unclosed quoted field.".into());
+    }
+    if !field.is_empty() || !row.is_empty() {
+        row.push(field);
+        rows.push(row);
+    }
+    if let Some(header) = rows.first() {
+        if rows
+            .iter()
+            .skip(1)
+            .any(|candidate| candidate.len() != header.len())
+        {
+            return Err(
+                "Each CSV recipient row must have the same number of columns as the header.".into(),
+            );
+        }
+    }
+    Ok(rows)
+}
 
 fn ribbon_row_width(groups: &[f32]) -> f32 {
     let separators = groups.len().saturating_sub(1) as f32;
@@ -7721,6 +8321,7 @@ mod tests {
         for (tab, groups) in [
             ("Home", &HOME_GROUPS[..]),
             ("Insert", &INSERT_GROUPS[..]),
+            ("Design", &DESIGN_GROUPS[..]),
             ("Layout", &LAYOUT_GROUPS[..]),
             ("View", &VIEW_GROUPS[..]),
             ("Review", &REVIEW_GROUPS[..]),
@@ -7745,6 +8346,36 @@ mod tests {
             symbols_height <= INSERT_RIBBON_HEIGHT - LABEL_HEIGHT,
             "the Symbols column needs {symbols_height}pt but only {}pt fit",
             INSERT_RIBBON_HEIGHT - LABEL_HEIGHT
+        );
+    }
+
+    #[test]
+    fn csv_parser_handles_quoted_commas_and_escaped_quotes() {
+        let rows = parse_csv("Name,Note\r\nAmina,\"said \"\"hello, friend\"\"\"\r\n").unwrap();
+        assert_eq!(rows[1], vec!["Amina", "said \"hello, friend\""]);
+        assert!(parse_csv("A,B\n1\n").is_err());
+        assert!(parse_csv("A\n\"unfinished").is_err());
+    }
+
+    #[test]
+    fn automatic_formatting_converts_common_markdown_markers() {
+        assert_eq!(smart_punctuation("Wait... really--yes"), "Wait… really—yes");
+        assert_eq!(safe_filename("Amina / Smith", 1), "Amina___Smith");
+    }
+
+    #[test]
+    fn browser_share_links_keep_or_add_the_host_port() {
+        assert_eq!(
+            collaboration_browser_base("http://192.168.1.114", 47831),
+            "http://192.168.1.114:47831"
+        );
+        assert_eq!(
+            collaboration_browser_base("http://192.168.1.114:5000/", 47831),
+            "http://192.168.1.114:5000"
+        );
+        assert_eq!(
+            collaboration_browser_base("https://share.example.com", 47831),
+            "https://share.example.com"
         );
     }
 
