@@ -408,6 +408,7 @@ pub struct RustWordApp {
     collaboration_port: u16,
     collaboration_address: String,
     collaboration_public_address: String,
+    collaboration_relay_url: String,
     collaboration_last_sent: Option<Document>,
     show_version_history: bool,
     security_dialog: Option<SecurityDialog>,
@@ -533,9 +534,10 @@ impl RustWordApp {
             source_year: String::new(),
             source_publisher: String::new(),
             collaboration: None,
-            collaboration_port: 47831,
+            collaboration_port: crate::collaboration::SharingConfig::default().default_port,
             collaboration_address: String::new(),
             collaboration_public_address: String::new(),
+            collaboration_relay_url: crate::collaboration::SharingConfig::default().relay_url,
             collaboration_last_sent: None,
             show_version_history: false,
             security_dialog: None,
@@ -2351,21 +2353,40 @@ impl RustWordApp {
         }
     }
 
+    fn start_remote_collaboration_host(&mut self) {
+        match crate::collaboration::Session::host_remote(self.collaboration_relay_url.trim()) {
+            Ok(session) => {
+                self.collaboration = Some(session);
+                self.collaboration_last_sent = None;
+                self.set_notice("Remote relay room is ready. Copy the invitation and send it to the other user.", false);
+            }
+            Err(error) => self.set_notice(error, true),
+        }
+    }
+
     fn browser_share_link(&self) -> Option<String> {
-        let token = self.collaboration.as_ref()?.browser_token()?;
+        let session = self.collaboration.as_ref()?;
+        if let Some(invitation) = session.remote_invite() {
+            return Some(invitation.to_owned());
+        }
+        let token = session.browser_token()?;
+        let active_port = session.port();
         let public_address = self.collaboration_public_address.trim();
         if public_address.starts_with("http://") || public_address.starts_with("https://") {
-            let base = public_address.trim_end_matches('/');
+            let base = collaboration_browser_base(public_address, active_port);
             return Some(format!("{base}/?token={token}"));
         }
         let host = if public_address.is_empty() {
             crate::collaboration::local_ipv4_address().unwrap_or_else(|| "127.0.0.1".to_owned())
-        } else if public_address.contains(':') {
-            public_address.to_owned()
         } else {
-            format!("{public_address}:{}", self.collaboration_port)
+            public_address.to_owned()
         };
-        Some(format!("http://{host}/?token={token}"))
+        let base = if host.contains(':') {
+            format!("http://{host}")
+        } else {
+            crate::collaboration::generate_share_url(&host, active_port)
+        };
+        Some(format!("{base}/?token={token}"))
     }
 
     fn join_collaboration(&mut self) {
@@ -2388,7 +2409,10 @@ impl RustWordApp {
             if self.is_edit_locked() {
                 if document != self.document {
                     self.collaboration_last_sent = None;
-                    self.set_notice("This document is locked; the collaborator update was declined.", true);
+                    self.set_notice(
+                        "This document is locked; the collaborator update was declined.",
+                        true,
+                    );
                 }
             } else {
                 document.read_only = self.document.read_only;
@@ -5302,8 +5326,7 @@ impl RustWordApp {
                         .range(1024..=65535)
                         .speed(1),
                 );
-                if ui
-                    .button("Host")
+                if ribbon_pill(ui, Some(RIcon::Link), None, "Host", false, true, 64.0, false)
                     .on_hover_text("Start hosting this document on your local network")
                     .clicked()
                 {
@@ -5314,10 +5337,9 @@ impl RustWordApp {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.collaboration_address)
                         .desired_width(145.0)
-                        .hint_text("192.168.1.20:47831"),
+                        .hint_text("IP:port or sharing link"),
                 );
-                if ui
-                    .button("Join")
+                if ribbon_pill(ui, Some(RIcon::ArrowRight), None, "Join", false, true, 68.0, false)
                     .on_hover_text("Join with a collaborator's LAN address and port")
                     .clicked()
                 {
@@ -5329,13 +5351,17 @@ impl RustWordApp {
         ribbon_group(ui, "Live session", COLLABORATION_GROUPS[1], H, |ui| {
             ui.vertical(|ui| {
                 if let Some(session) = &self.collaboration {
+                    ui.label(match session.mode() {
+                        crate::collaboration::SharingMode::Lan => "LAN session",
+                        crate::collaboration::SharingMode::Remote => "Remote relay session",
+                    });
                     ui.label(if session.connected() {
                         "Connected · syncing document"
                     } else {
                         "Waiting for a collaborator…"
                     })
                     .on_hover_text(session.description());
-                    if ui.button("Disconnect").clicked() {
+                    if ribbon_pill(ui, Some(RIcon::Cut), None, "Disconnect", false, true, 0.0, false).clicked() {
                         self.collaboration = None;
                         self.collaboration_last_sent = None;
                     }
@@ -5345,11 +5371,11 @@ impl RustWordApp {
             });
         });
         ribbon_divider(ui);
-        ribbon_group(ui, "Browser guest", COLLABORATION_GROUPS[2], H, |ui| {
+        ribbon_group(ui, "Browser / relay", COLLABORATION_GROUPS[2], H, |ui| {
             let can_copy = self
                 .collaboration
                 .as_ref()
-                .is_some_and(|session| session.browser_token().is_some());
+                .is_some_and(|session| session.browser_token().is_some() || session.remote_invite().is_some());
             ui.horizontal(|ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.collaboration_public_address)
@@ -5357,11 +5383,22 @@ impl RustWordApp {
                         .hint_text("Public host[:port]"),
                 )
                 .on_hover_text("Leave empty for a local network link. For internet guests, enter a public host and forward this port, or use an HTTPS reverse proxy.");
-                if ui.add_enabled(can_copy, Button::new("Copy link")).clicked() {
+                if ribbon_pill(ui, Some(RIcon::Link), None, "Copy link", false, can_copy, 0.0, false).clicked() {
                     if let Some(link) = self.browser_share_link() {
-                        ui.ctx().copy_text(link);
-                        self.set_notice("Browser sharing link copied. Anyone with it can edit the text.", false);
+                        ui.ctx().copy_text(link.clone());
+                        self.set_notice(format!("Browser sharing link copied: {link}"), false);
                     }
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.collaboration_relay_url)
+                        .desired_width(145.0)
+                        .hint_text("wss://relay.example.com"),
+                )
+                .on_hover_text("Use a deployed RustWord relay URL. Set RUSTWORD_RELAY_URL to prefill it.");
+                if ribbon_pill(ui, Some(RIcon::Link), None, "Host remote", false, true, 0.0, false).clicked() {
+                    self.start_remote_collaboration_host();
                 }
             });
         });
@@ -5373,9 +5410,7 @@ impl RustWordApp {
             H,
             |ui| {
                 ui.horizontal(|ui| {
-                    if ui
-                        .selectable_label(self.document.track_changes, "Track modifications")
-                        .clicked()
+                if ribbon_pill(ui, Some(RIcon::Header), None, "Track modifications", self.document.track_changes, true, 0.0, false).clicked()
                     {
                         let before = self.snapshot();
                         self.document.track_changes = !self.document.track_changes;
@@ -5385,10 +5420,10 @@ impl RustWordApp {
                     }
                 });
                 ui.horizontal(|ui| {
-                    if ui.button("Comment…").clicked() {
+                    if ribbon_pill(ui, Some(RIcon::TextBox), None, "Comment…", false, true, 0.0, false).clicked() {
                         self.begin_comment();
                     }
-                    if ui.button("Suggestion…").clicked() {
+                    if ribbon_pill(ui, Some(RIcon::Star), None, "Suggestion…", false, true, 0.0, false).clicked() {
                         self.begin_suggestion();
                     }
                 });
@@ -5397,10 +5432,10 @@ impl RustWordApp {
         ribbon_divider(ui);
         ribbon_group(ui, "Version history", COLLABORATION_GROUPS[4], H, |ui| {
             ui.horizontal(|ui| {
-                if ui.button("Save version").clicked() {
+                if ribbon_pill(ui, Some(RIcon::PageNumber), None, "Save version", false, true, 0.0, false).clicked() {
                     self.save_version(format!("Version {}", self.document.versions.len() + 1));
                 }
-                if ui.button("History").clicked() {
+                if ribbon_pill(ui, Some(RIcon::PageBreak), None, "History", false, true, 0.0, false).clicked() {
                     self.show_version_history = true;
                 }
             });
@@ -5411,11 +5446,11 @@ impl RustWordApp {
     fn security_ribbon(&mut self, ui: &mut egui::Ui) {
         const H: f32 = SECURITY_RIBBON_HEIGHT;
         ribbon_group(ui, "File protection", SECURITY_GROUPS[0], H, |ui| {
-            ui.horizontal(|ui| {
-                if ui.button("Password protect…").clicked() {
+            ui.vertical(|ui| {
+                if ribbon_pill(ui, Some(RIcon::Link), None, "Password protect…", false, true, 0.0, false).clicked() {
                     self.open_security_dialog(SecurityDialog::ProtectFile);
                 }
-                if self.protected_password.is_some() && ui.button("Remove password").clicked() {
+                if self.protected_password.is_some() && ribbon_pill(ui, Some(RIcon::Cut), None, "Remove password", false, true, 0.0, false).clicked() {
                     self.protected_password = None;
                     self.record_history();
                     self.document.edit_password = None;

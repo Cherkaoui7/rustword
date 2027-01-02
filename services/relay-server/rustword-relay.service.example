@@ -1,0 +1,20 @@
+[Unit]
+Description=RustWord collaboration relay
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=rustword-relay
+Group=rustword-relay
+Environment=RUSTWORD_RELAY_BIND=127.0.0.1:47832
+ExecStart=/opt/rustword/bin/rustword-relay
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

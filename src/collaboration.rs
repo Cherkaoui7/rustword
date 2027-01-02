@@ -9,6 +9,39 @@ use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+use futures_util::{SinkExt, StreamExt};
+use tokio_tungstenite::tungstenite::Message as WebSocketMessage;
+
+pub const DEFAULT_SHARING_PORT: u16 = 47831;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SharingMode {
+    Lan,
+    Remote,
+}
+
+#[derive(Clone, Debug)]
+pub struct SharingConfig {
+    pub default_port: u16,
+    pub relay_url: String,
+}
+
+impl Default for SharingConfig {
+    fn default() -> Self {
+        Self {
+            default_port: DEFAULT_SHARING_PORT,
+            relay_url: std::env::var("RUSTWORD_RELAY_URL").unwrap_or_default(),
+        }
+    }
+}
+
+pub fn generate_share_url(ip: &str, port: u16) -> String {
+    if ip.contains(':') && !ip.starts_with('[') {
+        format!("http://[{ip}]:{port}")
+    } else {
+        format!("http://{ip}:{port}")
+    }
+}
 
 pub struct Session {
     outgoing: SyncSender<Document>,
@@ -19,6 +52,8 @@ pub struct Session {
     worker: Option<JoinHandle<()>>,
     description: String,
     browser_token: Option<String>,
+    remote_invite: Option<String>,
+    mode: SharingMode,
     latest_document: Arc<Mutex<Option<Document>>>,
     port: u16,
 }
@@ -56,11 +91,27 @@ impl Session {
                 }
             }
         }).map_err(|error| error.to_string())?;
-        Ok(Self { outgoing, incoming, connected, awaiting_initial, stop, worker: Some(worker), description: format!("Host · port {bound_port}"), browser_token: Some(browser_token), latest_document, port: bound_port })
+        Ok(Self { outgoing, incoming, connected, awaiting_initial, stop, worker: Some(worker), description: format!("Host · port {bound_port}"), browser_token: Some(browser_token), remote_invite: None, mode: SharingMode::Lan, latest_document, port: bound_port })
+    }
+
+    pub fn host_remote(relay_url: &str) -> Result<Self, String> {
+        let mut room_bytes = [0u8; 18];
+        let mut token_bytes = [0u8; 32];
+        let random = SystemRandom::new();
+        random.fill(&mut room_bytes).map_err(|_| "Could not create a relay room.".to_owned())?;
+        random.fill(&mut token_bytes).map_err(|_| "Could not create a relay invitation.".to_owned())?;
+        let room_id = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(room_bytes);
+        let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(token_bytes);
+        let invite = relay_invitation(relay_url, &room_id, &token)?;
+        Self::connect_remote(invite, false)
     }
 
     pub fn join(address: &str) -> Result<Self, String> {
         let address = address.trim();
+        if address.starts_with("ws://") || address.starts_with("wss://") {
+            return Self::connect_remote(address.to_owned(), true);
+        }
+        let address = normalize_join_address(address)?;
         let socket = address.to_socket_addrs().map_err(|error| format!("Invalid host address: {error}"))?
             .next().ok_or_else(|| "Enter a host address and port, for example 192.168.1.20:47831".to_owned())?;
         let stream = TcpStream::connect_timeout(&socket, Duration::from_secs(4)).map_err(|error| format!("Could not connect to {address}: {error}"))?;
@@ -76,7 +127,94 @@ impl Session {
             bridge_native(stream, &outgoing_rx, &incoming_tx, &worker_stop, None, Vec::new());
             worker_connected.store(false, Ordering::Relaxed);
         }).map_err(|error| error.to_string())?;
-        Ok(Self { outgoing, incoming, connected, awaiting_initial, stop, worker: Some(worker), description: format!("Peer · {address}"), browser_token: None, latest_document, port: socket.port() })
+        Ok(Self { outgoing, incoming, connected, awaiting_initial, stop, worker: Some(worker), description: format!("Peer · {address}"), browser_token: None, remote_invite: None, mode: SharingMode::Lan, latest_document, port: socket.port() })
+    }
+
+    fn connect_remote(invite: String, awaiting_initial: bool) -> Result<Self, String> {
+        validate_relay_invite(&invite)?;
+        let (outgoing, outgoing_rx) = mpsc::sync_channel(1);
+        let (incoming_tx, incoming) = mpsc::channel();
+        let connected = Arc::new(AtomicBool::new(false));
+        let awaiting = Arc::new(AtomicBool::new(awaiting_initial));
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_connected = connected.clone();
+        let worker_stop = stop.clone();
+        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+        let worker_invite = invite.clone();
+        let worker = thread::Builder::new().name("rustword-remote-relay".into()).spawn(move || {
+            let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                Ok(runtime) => runtime,
+                Err(error) => { let _ = ready_tx.send(Err(format!("Could not start relay runtime: {error}"))); return; }
+            };
+            let connected_socket = runtime.block_on(async {
+                tokio::time::timeout(
+                    Duration::from_secs(10),
+                    tokio_tungstenite::connect_async(&worker_invite),
+                )
+                .await
+            });
+            let (socket, _) = match connected_socket {
+                Ok(Ok(result)) => result,
+                Ok(Err(error)) => { let _ = ready_tx.send(Err(format!("Could not connect to relay: {error}"))); return; }
+                Err(_) => { let _ = ready_tx.send(Err("Timed out while connecting to relay.".to_owned())); return; }
+            };
+            worker_connected.store(true, Ordering::Relaxed);
+            let _ = ready_tx.send(Ok(()));
+            runtime.block_on(async move {
+                let (mut sender, mut receiver) = socket.split();
+                while !worker_stop.load(Ordering::Relaxed) {
+                    match outgoing_rx.try_recv() {
+                        Ok(document) => {
+                            let message = serde_json::json!({ "type": "document", "document": document });
+                            if sender.send(WebSocketMessage::Text(message.to_string().into())).await.is_err() { break; }
+                        }
+                        Err(TryRecvError::Disconnected) => break,
+                        Err(TryRecvError::Empty) => {}
+                    }
+                    tokio::select! {
+                        incoming_message = receiver.next() => match incoming_message {
+                            Some(Ok(WebSocketMessage::Text(text))) => {
+                                if let Ok(value) = serde_json::from_str::<serde_json::Value>(text.as_str()) {
+                                    if let Some(document) = value.get("document") {
+                                        if let Ok(document) = serde_json::from_value::<Document>(document.clone()) {
+                                            if incoming_tx.send(document).is_err() { break; }
+                                        }
+                                    }
+                                }
+                            }
+                            Some(Ok(WebSocketMessage::Ping(payload))) => {
+                                if sender.send(WebSocketMessage::Pong(payload)).await.is_err() { break; }
+                            }
+                            Some(Ok(WebSocketMessage::Close(_))) | None | Some(Err(_)) => break,
+                            Some(Ok(WebSocketMessage::Binary(_))) | Some(Ok(WebSocketMessage::Pong(_))) | Some(Ok(WebSocketMessage::Frame(_))) => {}
+                        },
+                        _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+                    }
+                }
+                let _ = sender.send(WebSocketMessage::Close(None)).await;
+            });
+            worker_connected.store(false, Ordering::Relaxed);
+        }).map_err(|error| error.to_string())?;
+        match ready_rx.recv_timeout(Duration::from_secs(12)) {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => return Err(error),
+            Err(_) => return Err("Timed out while connecting to the relay.".to_owned()),
+        }
+        let port = url::Url::parse(&invite).ok().and_then(|url| url.port_or_known_default()).unwrap_or(DEFAULT_SHARING_PORT);
+        Ok(Self {
+            outgoing,
+            incoming,
+            connected,
+            awaiting_initial: awaiting,
+            stop,
+            worker: Some(worker),
+            description: "Remote relay session".to_owned(),
+            browser_token: None,
+            remote_invite: Some(invite),
+            mode: SharingMode::Remote,
+            latest_document: Arc::new(Mutex::new(None)),
+            port,
+        })
     }
 
     pub fn send(&self, document: Document) -> bool {
@@ -107,7 +245,91 @@ impl Session {
     pub fn awaiting_initial(&self) -> bool { self.awaiting_initial.load(Ordering::Relaxed) }
     pub fn description(&self) -> &str { &self.description }
     pub fn browser_token(&self) -> Option<&str> { self.browser_token.as_deref() }
+    pub fn remote_invite(&self) -> Option<&str> { self.remote_invite.as_deref() }
+    pub fn mode(&self) -> SharingMode { self.mode }
     pub fn port(&self) -> u16 { self.port }
+}
+
+fn relay_invitation(relay_url: &str, room_id: &str, token: &str) -> Result<String, String> {
+    let mut url = url::Url::parse(relay_url.trim())
+        .map_err(|_| "Enter a valid relay URL, such as https://name.trycloudflare.com".to_owned())?;
+    if url.host_str().is_none() {
+        return Err("The relay URL must include a host name.".to_owned());
+    }
+    match url.scheme() {
+        "https" => url
+            .set_scheme("wss")
+            .map_err(|_| "The relay URL must use HTTPS or WSS.".to_owned())?,
+        "http" => url
+            .set_scheme("ws")
+            .map_err(|_| "The relay URL must use HTTP or WebSocket.".to_owned())?,
+        "ws" | "wss" => {}
+        _ => return Err("The relay URL must use HTTPS or WSS.".to_owned()),
+    }
+    if url.scheme() == "ws" && !is_loopback_host(url.host_str().unwrap_or_default()) {
+        return Err("Remote relay connections require wss://; ws:// is allowed only for local testing.".to_owned());
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("Credentials do not belong in the relay URL.".to_owned());
+    }
+    let prefix = url.path().trim_end_matches('/');
+    url.set_path(&format!("{prefix}/ws/{room_id}"));
+    url.set_query(None);
+    url.query_pairs_mut().append_pair("token", token);
+    url.set_fragment(None);
+    Ok(url.to_string())
+}
+
+fn validate_relay_invite(invite: &str) -> Result<(), String> {
+    let url = url::Url::parse(invite).map_err(|_| "Invalid relay invitation URL".to_owned())?;
+    if !matches!(url.scheme(), "ws" | "wss") {
+        return Err("Relay invitations must use ws:// or wss://".to_owned());
+    }
+    if url.scheme() == "ws" && !is_loopback_host(url.host_str().unwrap_or_default()) {
+        return Err("Remote relay invitations must use wss://.".to_owned());
+    }
+    if !url.path().contains("/ws/") || !url.query_pairs().any(|(key, value)| key == "token" && !value.is_empty()) {
+        return Err("The relay invitation is missing its room or access token.".to_owned());
+    }
+    Ok(())
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+fn normalize_join_address(address: &str) -> Result<String, String> {
+    let input = address.trim();
+    if input.is_empty() {
+        return Err("Please enter a sharing address".to_owned());
+    }
+    let normalized = if input.contains("://") {
+        let url = url::Url::parse(input).map_err(|_| "Invalid sharing URL".to_owned())?;
+        let host = url.host_str().ok_or_else(|| "Missing host".to_owned())?;
+        let port = url.port().unwrap_or(DEFAULT_SHARING_PORT);
+        if host.contains(':') {
+            format!("[{host}]:{port}")
+        } else {
+            format!("{host}:{port}")
+        }
+    } else if input.starts_with('[') {
+        let Some(end) = input.find(']') else {
+            return Err("Invalid IPv6 host address".to_owned());
+        };
+        if input[end + 1..].is_empty() {
+            format!("{input}:{DEFAULT_SHARING_PORT}")
+        } else {
+            input.to_owned()
+        }
+    } else if !input.contains(':') {
+        format!("{input}:{DEFAULT_SHARING_PORT}")
+    } else {
+        input.to_owned()
+    };
+    normalized
+        .to_socket_addrs()
+        .map_err(|_| "Invalid host address or port".to_owned())?;
+    Ok(normalized)
 }
 
 impl Drop for Session {
@@ -424,6 +646,76 @@ fn bridge_native(mut stream: TcpStream, outgoing: &Receiver<Document>, incoming:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn join_accepts_addresses_and_browser_sharing_links() {
+        assert_eq!(normalize_join_address("192.168.1.114"), Ok("192.168.1.114:47831".to_owned()));
+        assert_eq!(normalize_join_address("192.168.1.114:5000"), Ok("192.168.1.114:5000".to_owned()));
+        assert_eq!(normalize_join_address("http://192.168.1.114/?token=abc"), Ok("192.168.1.114:47831".to_owned()));
+        assert_eq!(normalize_join_address("http://192.168.1.114:5000/?token=abc"), Ok("192.168.1.114:5000".to_owned()));
+        assert_eq!(normalize_join_address("https://192.168.1.105:47831/?token=abc"), Ok("192.168.1.105:47831".to_owned()));
+        assert!(normalize_join_address("").is_err());
+        assert!(normalize_join_address("not an address").is_err());
+    }
+
+    #[test]
+    fn generated_share_url_includes_the_listening_port() {
+        assert_eq!(generate_share_url("192.168.1.105", DEFAULT_SHARING_PORT), "http://192.168.1.105:47831");
+    }
+
+    #[test]
+    fn remote_invitation_uses_a_secure_websocket_room_and_token() {
+        let invite = relay_invitation("wss://relay.example.com", "room_abcdefghijklmnopqr", "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ012345",).unwrap();
+        assert!(invite.starts_with("wss://relay.example.com/ws/room_abcdefghijklmnopqr?token="));
+        assert!(validate_relay_invite(&invite).is_ok());
+        assert!(validate_relay_invite("wss://relay.example.com/ws/room").is_err());
+        assert!(relay_invitation("http://relay.example.com", "room", "token").is_err());
+        assert!(relay_invitation("ws://relay.example.com", "room", "token").is_err());
+        assert!(relay_invitation("ws://127.0.0.1:47832", "room", "token").is_ok());
+    }
+
+    #[test]
+    fn quick_tunnel_https_url_is_converted_to_secure_websocket() {
+        let invitation = relay_invitation(
+            "https://seasonal-deck.trycloudflare.com",
+            "abcdefghijklmnopqrstuvwx",
+            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ012345",
+        )
+        .unwrap();
+        assert!(invitation.starts_with("wss://seasonal-deck.trycloudflare.com/ws/"));
+        assert!(invitation.ends_with("?token=abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ012345"));
+    }
+
+    #[test]
+    fn remote_session_sends_and_receives_a_document_over_websocket() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            runtime.block_on(async move {
+                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+                if let Some(Ok(WebSocketMessage::Text(message))) = socket.next().await {
+                    socket.send(WebSocketMessage::Text(message)).await.unwrap();
+                }
+            });
+        });
+        let invitation = format!("ws://127.0.0.1:{port}/ws/abcdefghijklmnopqrstuvwx?token=abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ012345");
+        let session = Session::join(&invitation).unwrap();
+        let document = Document::from_text("Remote relay round trip", TextStyle::default());
+        assert!(session.send(document));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let received = loop {
+            if let Some(document) = session.receive_latest() { break document; }
+            assert!(Instant::now() < deadline, "remote relay did not return the document");
+            thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(received.plain_text(), "Remote relay round trip");
+        drop(session);
+        server.join().unwrap();
+    }
 
     #[test]
     fn browser_guest_receives_page_and_shared_document_over_websocket() {
