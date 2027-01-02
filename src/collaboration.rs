@@ -86,7 +86,7 @@ impl Session {
                         bridge_host(stream, &outgoing_rx, &incoming_tx, &worker_stop, &worker_token, &worker_latest_document);
                         worker_connected.store(false, Ordering::Relaxed);
                     }
-                    Err(error) if error.kind() == ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(40)),
+                    Err(error) if error.kind() == ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(8)),
                     Err(_) => break,
                 }
             }
@@ -458,7 +458,20 @@ fn handle_browser_http(
 struct BrowserEdit {
     #[serde(rename = "type")]
     kind: String,
-    text: String,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    document: Option<Document>,
+}
+
+fn browser_document_snapshot(document: &Document) -> Document {
+    Document {
+        paragraphs: document.paragraphs.clone(),
+        theme: document.theme.clone(),
+        page_layout: document.page_layout,
+        read_only: document.read_only,
+        ..Document::default()
+    }
 }
 
 fn bridge_browser(
@@ -469,18 +482,21 @@ fn bridge_browser(
     shared_latest: &Arc<Mutex<Option<Document>>>,
 ) {
     let mut received = Vec::new();
+    let mut fragmented = Vec::new();
+    let mut fragmented_opcode: Option<u8> = None;
     let mut pending = Vec::new();
     let mut write_at = 0usize;
+    let _ = stream.set_nodelay(true);
     let mut latest_document = shared_latest.lock().ok().and_then(|latest| latest.clone());
     if let Some(document) = &latest_document {
-        let message = serde_json::json!({ "type": "document", "text": document.plain_text() });
+        let message = serde_json::json!({ "type": "document", "document": browser_document_snapshot(document) });
         pending = websocket_frame(message.to_string().as_bytes());
     }
     let mut read_buffer = [0u8; 8192];
     while !stop.load(Ordering::Relaxed) {
         if pending.is_empty() {
             if let Ok(document) = outgoing.try_recv() {
-                let message = serde_json::json!({ "type": "document", "text": document.plain_text() });
+                let message = serde_json::json!({ "type": "document", "document": browser_document_snapshot(&document) });
                 pending = websocket_frame(message.to_string().as_bytes());
                 latest_document = Some(document);
                 if let (Ok(mut shared), Some(latest)) = (shared_latest.lock(), latest_document.as_ref()) {
@@ -509,17 +525,57 @@ fn bridge_browser(
             Err(_) => return,
         }
         loop {
-            let frame = match take_websocket_frame(&mut received) {
+            let (fin, opcode, payload) = match take_websocket_frame(&mut received) {
                 Ok(Some(frame)) => frame,
                 Ok(None) => break,
                 Err(()) => return,
             };
-            match frame.0 {
+            let (opcode, payload) = match opcode {
+                0 => {
+                    let Some(start_opcode) = fragmented_opcode else { continue; };
+                    if fragmented.len().saturating_add(payload.len()) > 64 * 1024 * 1024 {
+                        fragmented.clear();
+                        fragmented_opcode = None;
+                        continue;
+                    }
+                    fragmented.extend_from_slice(&payload);
+                    if !fin { continue; }
+                    fragmented_opcode = None;
+                    (start_opcode, std::mem::take(&mut fragmented))
+                }
+                9 | 10 => (opcode, payload),
+                _ if !fin => {
+                    fragmented.clear();
+                    fragmented.extend_from_slice(&payload);
+                    fragmented_opcode = Some(opcode);
+                    continue;
+                }
+                _ => {
+                    fragmented_opcode = None;
+                    fragmented.clear();
+                    (opcode, payload)
+                }
+            };
+            match opcode {
                 1 => {
-                    let Ok(edit) = serde_json::from_slice::<BrowserEdit>(&frame.1) else { continue };
-                    if edit.kind != "edit" || edit.text.len() > 16 * 1024 * 1024 { continue; }
+                    let Ok(edit) = serde_json::from_slice::<BrowserEdit>(&payload) else { continue };
+                    if edit.kind != "edit" { continue; }
                     let mut document = latest_document.clone().unwrap_or_default();
-                    document.paragraphs = Document::from_text(&edit.text, TextStyle::default()).paragraphs;
+                    if document.read_only { continue; }
+                    if let Some(browser_document) = edit.document {
+                        if payload.len() > 64 * 1024 * 1024 { continue; }
+                        // Browser guests can edit document content and presentation, but cannot
+                        // change desktop-side protection, properties, or collaboration history.
+                        document.paragraphs = browser_document.paragraphs;
+                        document.theme = browser_document.theme;
+                        document.page_layout = browser_document.page_layout;
+                    } else if let Some(text) = edit.text {
+                        if text.len() > 64 * 1024 * 1024 { continue; }
+                        document.paragraphs = Document::from_text(&text, TextStyle::default()).paragraphs;
+                    } else {
+                        continue;
+                    }
+                    document.sanitize();
                     latest_document = Some(document.clone());
                     if let Ok(mut shared) = shared_latest.lock() {
                         *shared = Some(document.clone());
@@ -527,12 +583,12 @@ fn bridge_browser(
                     if incoming.send(document).is_err() { return; }
                 }
                 8 => return,
-                9 => { let _ = stream.write(&websocket_control_frame(10, &frame.1)); }
+                9 => { let _ = stream.write(&websocket_control_frame(10, &payload)); }
                 _ => {}
             }
         }
-        if received.len() > 32 * 1024 * 1024 { return; }
-        thread::sleep(Duration::from_millis(12));
+        if received.len() > 96 * 1024 * 1024 { return; }
+        thread::sleep(Duration::from_millis(4));
     }
 }
 
@@ -558,8 +614,9 @@ fn websocket_control_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
     frame
 }
 
-fn take_websocket_frame(buffer: &mut Vec<u8>) -> Result<Option<(u8, Vec<u8>)>, ()> {
+fn take_websocket_frame(buffer: &mut Vec<u8>) -> Result<Option<(bool, u8, Vec<u8>)>, ()> {
     if buffer.len() < 2 { return Ok(None); }
+    let fin = buffer[0] & 0x80 != 0;
     let opcode = buffer[0] & 0x0f;
     let masked = buffer[1] & 0x80 != 0;
     let mut length = (buffer[1] & 0x7f) as usize;
@@ -574,7 +631,7 @@ fn take_websocket_frame(buffer: &mut Vec<u8>) -> Result<Option<(u8, Vec<u8>)>, (
         length = usize::try_from(length64).map_err(|_| ())?;
         header = 10;
     }
-    if length > 16 * 1024 * 1024 { return Err(()); }
+    if length > 64 * 1024 * 1024 { return Err(()); }
     let mask_start = header;
     if masked { header += 4; }
     let total = header.checked_add(length).ok_or(())?;
@@ -585,7 +642,7 @@ fn take_websocket_frame(buffer: &mut Vec<u8>) -> Result<Option<(u8, Vec<u8>)>, (
         for (index, byte) in payload.iter_mut().enumerate() { *byte ^= mask[index % 4]; }
     }
     buffer.drain(..total);
-    Ok(Some((opcode, payload)))
+    Ok(Some((fin, opcode, payload)))
 }
 
 pub fn local_ipv4_address() -> Option<String> {
@@ -754,16 +811,18 @@ mod tests {
         let response = String::from_utf8_lossy(&data[..header_end]);
         assert!(response.starts_with("HTTP/1.1 101 Switching Protocols"));
         let mut frame_bytes = data[header_end..].to_vec();
-        let (opcode, payload) = loop {
+        let (fin, opcode, payload) = loop {
             if let Some(frame) = take_websocket_frame(&mut frame_bytes).unwrap() { break frame; }
             let count = socket.read(&mut buffer).unwrap();
             assert_ne!(count, 0, "server closed before sending the browser document");
             frame_bytes.extend_from_slice(&buffer[..count]);
         };
+        assert!(fin);
         assert_eq!(opcode, 1);
         let message: serde_json::Value = serde_json::from_slice(&payload).unwrap();
         assert_eq!(message["type"], "document");
-        assert_eq!(message["text"], "Browser collaboration works");
+        assert_eq!(message["document"]["paragraphs"][0]["chars"][0]["ch"], "B");
+        assert!(message.get("text").is_none(), "document should not be duplicated in the browser payload");
 
         let edit = serde_json::json!({ "type": "edit", "text": "Edited in the browser" })
             .to_string()
@@ -786,5 +845,53 @@ mod tests {
         };
         assert_eq!(edited_document.plain_text(), "Edited in the browser");
         assert_eq!(edited_document.properties.author, "Shared author");
+    }
+
+
+
+    #[test]
+    fn browser_edit_reassembles_fragmented_websocket_messages() {
+        let session = Session::host(0).expect("start sharing");
+        let seed = Document::from_text("Seed", TextStyle::default());
+        assert!(session.send(seed));
+        let token = session.browser_token().unwrap().to_owned();
+        let mut socket = TcpStream::connect(("127.0.0.1", session.port())).unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        write!(socket, "GET /collab?token={token} HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n").unwrap();
+        let mut data = Vec::new();
+        let mut buffer = [0u8; 65536];
+        let header_end = loop {
+            let count = socket.read(&mut buffer).unwrap();
+            assert_ne!(count, 0);
+            data.extend_from_slice(&buffer[..count]);
+            if let Some(end) = data.windows(4).position(|w| w == b"\r\n\r\n") { if data.len() >= end + 4 + 2 { break end + 4; } }
+        };
+        let mut frame_bytes = data[header_end..].to_vec();
+        loop {
+            if let Some(_frame) = take_websocket_frame(&mut frame_bytes).unwrap() { break; }
+            let count = socket.read(&mut buffer).unwrap();
+            assert_ne!(count, 0);
+            frame_bytes.extend_from_slice(&buffer[..count]);
+        }
+        let document = Document::from_text("Fragmented browser edit arrives", TextStyle::default());
+        let payload = serde_json::to_vec(&serde_json::json!({ "type": "edit", "document": document })).unwrap();
+        let mask = [7u8, 19, 31, 43];
+        let chunks: Vec<&[u8]> = payload.chunks(19).collect();
+        for (index, chunk) in chunks.iter().enumerate() {
+            let first = index == 0;
+            let last = index + 1 == chunks.len();
+            let opcode: u8 = if first { 1 } else { 0 };
+            let mut frame = vec![(if last { 0x80 } else { 0 }) | opcode, 0x80 | (chunk.len() as u8)];
+            frame.extend_from_slice(&mask);
+            frame.extend(chunk.iter().enumerate().map(|(i, b)| *b ^ mask[i % 4]));
+            socket.write_all(&frame).unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let edited = loop {
+            if let Some(document) = session.receive_latest() { break document; }
+            assert!(Instant::now() < deadline, "fragmented edit was not forwarded");
+            thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(edited.plain_text(), "Fragmented browser edit arrives");
     }
 }

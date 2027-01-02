@@ -712,20 +712,23 @@ impl Document {
     }
 
     pub fn word_count(&self) -> usize {
-        self.paragraphs
-            .iter()
-            .map(|paragraph| {
-                paragraph
-                    .chars
-                    .iter()
-                    .filter(|styled| styled.change != Some(ChangeMark::Deleted))
-                    .map(|styled| styled.ch)
-                    .collect::<String>()
-            })
-            .collect::<Vec<_>>()
-            .join(" ")
-            .split_whitespace()
-            .count()
+        let mut count = 0;
+        let mut in_word = false;
+        for paragraph in &self.paragraphs {
+            for styled in &paragraph.chars {
+                if styled.change == Some(ChangeMark::Deleted) {
+                    continue;
+                }
+                if styled.ch.is_whitespace() {
+                    in_word = false;
+                } else if !in_word {
+                    in_word = true;
+                    count += 1;
+                }
+            }
+            in_word = false;
+        }
+        count
     }
 
     pub fn char_count(&self) -> usize {
@@ -1089,6 +1092,7 @@ impl Document {
         }
     }
 
+    #[cfg(test)]
     pub fn insert_break(&mut self, position: usize, kind: BreakBefore) -> usize {
         let position = position.min(self.len());
         let (paragraph, local) = self.location(position);

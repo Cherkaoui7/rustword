@@ -1146,6 +1146,16 @@ pub fn show(
     selected_table_cell: Option<(usize, usize)>,
     table_cell_anchor: Option<(usize, usize)>,
 ) -> EditorResult {
+    // Keep the whole page inside the central panel: shrink the effective zoom
+    // when the window is narrower than the selected page zoom.
+    let (page_width_pt, _) = document.page_layout.dimensions_pt();
+    let page_width_px = page_width_pt * 96.0 / 72.0 * zoom;
+    let available_width = (ui.available_width() - 40.0).max(160.0);
+    let zoom = if page_width_px > available_width {
+        (zoom * available_width / page_width_px).max(0.15)
+    } else {
+        zoom
+    };
     let layout = build_layout(ui, document, zoom);
     let mut actions = Vec::new();
     let selection = ordered(anchor.unwrap_or(caret), caret);

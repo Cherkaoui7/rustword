@@ -1,5 +1,5 @@
 use crate::document::{
-    AcademicNote, Align, BreakBefore, ChangeMark, ChartKind, CitationSource, DiagramLayout,
+    AcademicNote, Align, ChangeMark, ChartKind, CitationSource, DiagramLayout,
     Document, DocumentProperties, DocumentVersion, FontFamily, IconKind, IndexEntry, InlineElement,
     ListStyle, MergedCell, PageLayout, PageOrientation, PageSize, ReviewComment, ShapeKind,
     TableCellAlignment, TableCellFormat, TableCellVerticalAlignment, TableStyle, TextStyle,
@@ -393,6 +393,8 @@ pub struct RustWordApp {
     replace_text: String,
     proofing_language: ProofingLanguage,
     ignored_misspellings: HashSet<(ProofingLanguage, String)>,
+    proofing_cache: Option<(u64, ProofingLanguage, Vec<(usize, usize)>)>,
+    document_revision: u64,
     show_comments: bool,
     comment_draft: String,
     comment_anchor: (usize, usize),
@@ -410,6 +412,7 @@ pub struct RustWordApp {
     collaboration_public_address: String,
     collaboration_relay_url: String,
     collaboration_last_sent: Option<Document>,
+    collaboration_sent_revision: Option<u64>,
     show_version_history: bool,
     security_dialog: Option<SecurityDialog>,
     security_password: String,
@@ -522,6 +525,8 @@ impl RustWordApp {
             replace_text: String::new(),
             proofing_language: ProofingLanguage::EnglishUs,
             ignored_misspellings: HashSet::new(),
+            proofing_cache: None,
+            document_revision: 0,
             show_comments: false,
             comment_draft: String::new(),
             comment_anchor: (0, 0),
@@ -539,6 +544,7 @@ impl RustWordApp {
             collaboration_public_address: String::new(),
             collaboration_relay_url: crate::collaboration::SharingConfig::default().relay_url,
             collaboration_last_sent: None,
+            collaboration_sent_revision: None,
             show_version_history: false,
             security_dialog: None,
             security_password: String::new(),
@@ -614,10 +620,36 @@ impl RustWordApp {
     }
 
     fn refresh_dirty(&mut self) {
+        self.document_revision = self.document_revision.wrapping_add(1);
         self.dirty = self
             .clean_document
             .as_ref()
             .is_none_or(|document| document != &self.document);
+    }
+
+    fn proofing_ranges(&mut self) -> Vec<(usize, usize)> {
+        if let Some((revision, language, ranges)) = &self.proofing_cache {
+            if *revision == self.document_revision && *language == self.proofing_language {
+                return ranges.clone();
+            }
+        }
+        let plain_text = self.document.plain_text();
+        let ranges: Vec<(usize, usize)> =
+            proofing::misspelled_ranges(&plain_text, self.proofing_language)
+                .into_iter()
+                .filter(|(start, end)| {
+                    let word: String = plain_text
+                        .chars()
+                        .skip(*start)
+                        .take(end.saturating_sub(*start))
+                        .collect();
+                    !self
+                        .ignored_misspellings
+                        .contains(&(self.proofing_language, word))
+                })
+                .collect();
+        self.proofing_cache = Some((self.document_revision, self.proofing_language, ranges.clone()));
+        ranges
     }
 
     fn restore(&mut self, entry: HistoryEntry) {
@@ -872,19 +904,6 @@ impl RustWordApp {
             self.document.page_layout = layout;
             self.refresh_dirty();
         }
-    }
-
-    fn insert_document_break(&mut self, kind: BreakBefore) {
-        if self.has_selection() {
-            self.record_history();
-            let (start, end) = self.selection();
-            self.caret = self.document.delete_range(start, end);
-            self.anchor = None;
-        }
-        self.caret = self.document.insert_break(self.caret, kind);
-        self.anchor = None;
-        self.selected_block = None;
-        self.refresh_dirty();
     }
 
     fn insert(&mut self, text: String) {
@@ -2347,6 +2366,8 @@ impl RustWordApp {
             Ok(session) => {
                 self.collaboration = Some(session);
                 self.collaboration_last_sent = None;
+
+                self.collaboration_sent_revision = None;
                 self.set_notice("Sharing is ready. Copy a browser link; internet guests need a public route to this port.", false);
             }
             Err(error) => self.set_notice(error, true),
@@ -2358,6 +2379,8 @@ impl RustWordApp {
             Ok(session) => {
                 self.collaboration = Some(session);
                 self.collaboration_last_sent = None;
+
+                self.collaboration_sent_revision = None;
                 self.set_notice("Remote relay room is ready. Copy the invitation and send it to the other user.", false);
             }
             Err(error) => self.set_notice(error, true),
@@ -2394,6 +2417,8 @@ impl RustWordApp {
             Ok(session) => {
                 self.collaboration = Some(session);
                 self.collaboration_last_sent = None;
+
+                self.collaboration_sent_revision = None;
                 self.set_notice("Connected to the shared document.", false);
             }
             Err(error) => self.set_notice(error, true),
@@ -2409,6 +2434,8 @@ impl RustWordApp {
             if self.is_edit_locked() {
                 if document != self.document {
                     self.collaboration_last_sent = None;
+
+                    self.collaboration_sent_revision = None;
                     self.set_notice(
                         "This document is locked; the collaborator update was declined.",
                         true,
@@ -2427,17 +2454,23 @@ impl RustWordApp {
                     self.redo.clear();
                     self.refresh_dirty();
                     self.collaboration_last_sent = Some(self.document.clone());
+                    self.collaboration_sent_revision = Some(self.document_revision);
                     self.set_notice("A collaborator updated the shared document.", false);
                 }
             }
         }
         if let Some(session) = &self.collaboration {
-            let current = self.document.clone();
+            let revision = self.document_revision;
             if !session.awaiting_initial()
-                && self.collaboration_last_sent.as_ref() != Some(&current)
-                && session.send(current.clone())
+                && self.collaboration_sent_revision != Some(revision)
             {
-                self.collaboration_last_sent = Some(current);
+                let current = self.document.clone();
+                if self.collaboration_last_sent.as_ref() != Some(&current)
+                    && session.send(current.clone())
+                {
+                    self.collaboration_last_sent = Some(current);
+                    self.collaboration_sent_revision = Some(revision);
+                }
             }
             ctx.request_repaint_after(std::time::Duration::from_millis(80));
         }
@@ -2476,6 +2509,8 @@ impl RustWordApp {
                 self.anchor = None;
                 self.refresh_dirty();
                 self.collaboration_last_sent = None;
+
+                self.collaboration_sent_revision = None;
                 self.set_notice(format!("Restored {}", version.label), false);
             }
             Err(error) => self.set_notice(format!("Could not restore this version: {error}"), true),
@@ -2543,6 +2578,7 @@ impl RustWordApp {
                 if !word.is_empty() {
                     self.ignored_misspellings
                         .insert((self.proofing_language, word));
+                    self.proofing_cache = None;
                 }
             }
             EditorAction::SelectTableCell {
@@ -2929,6 +2965,8 @@ impl RustWordApp {
     }
 
     fn reset_after_document_swap(&mut self) {
+        self.document_revision = self.document_revision.wrapping_add(1);
+        self.proofing_cache = None;
         self.texture_cache.clear();
         self.selected_block = None;
         self.editing_block = None;
@@ -3298,10 +3336,10 @@ impl RustWordApp {
 
     fn start_dictation(&mut self) {
         #[cfg(target_os = "windows")]
-        self.set_notice(
-            "Click in the document and press Windows+H to dictate with Windows Voice Typing.",
-            false,
-        );
+        {
+            trigger_windows_voice_typing();
+            self.set_notice("Windows Voice Typing started. Speak now, or press Windows+H to stop.", false);
+        }
         #[cfg(not(target_os = "windows"))]
         self.set_notice(
             "Use your operating system's dictation shortcut while the document has focus.",
@@ -4539,28 +4577,7 @@ impl RustWordApp {
             });
         });
         ribbon_divider(ui);
-        ribbon_group(ui, "Themes", DESIGN_GROUPS[1], H, |ui| {
-            let themes = [
-                ("Ocean Blue", [35, 93, 171]),
-                ("Forest", [38, 119, 91]),
-                ("Warm", [179, 86, 50]),
-                ("Slate", [72, 83, 101]),
-            ];
-            ui.vertical(|ui| {
-                for row in themes.chunks(2) {
-                    ui.horizontal(|ui| {
-                        for (name, color) in row {
-                            if theme_preview_button(ui, name, *color, self.document.theme == *name)
-                            {
-                                self.apply_document_theme(name);
-                            }
-                        }
-                    });
-                }
-            });
-        });
-        ribbon_divider(ui);
-        ribbon_group(ui, "Automation", DESIGN_GROUPS[2], H, |ui| {
+        ribbon_group(ui, "Automation", DESIGN_GROUPS[1], H, |ui| {
             ui.vertical(|ui| {
                 if ribbon_pill(
                     ui,
@@ -4691,37 +4708,6 @@ impl RustWordApp {
         self.typing_style.italic = italic;
         self.typing_style.color = color;
         self.refresh_dirty();
-    }
-
-    fn apply_document_theme(&mut self, theme: &str) {
-        if self.document.theme == theme {
-            return;
-        }
-        self.record_history();
-        self.document.theme = theme.to_owned();
-        let color = document_theme_color(theme);
-        let headings: Vec<(usize, usize)> = self
-            .document
-            .paragraphs
-            .iter()
-            .enumerate()
-            .filter(|(_, paragraph)| paragraph.heading_level.is_some())
-            .map(|(index, paragraph)| {
-                (
-                    self.document.global_position(index, 0),
-                    paragraph.chars.len(),
-                )
-            })
-            .collect();
-        for (start, length) in headings {
-            self.document
-                .apply_style(start, start + length, |style| style.color = color);
-        }
-        self.refresh_dirty();
-        self.set_notice(
-            format!("{theme} theme applied to document headings."),
-            false,
-        );
     }
 
     fn step_font_size(&mut self, direction: i32) {
@@ -5167,42 +5153,6 @@ impl RustWordApp {
                 );
             });
         });
-        ribbon_divider(ui);
-        ribbon_group(ui, "Breaks", LAYOUT_GROUPS[2], H, |ui| {
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 5.0;
-                if ribbon_pill(
-                    ui,
-                    Some(RIcon::PageBreak),
-                    None,
-                    "Page break",
-                    false,
-                    true,
-                    140.0,
-                    false,
-                )
-                .on_hover_text("Start the next paragraph on a new page")
-                .clicked()
-                {
-                    self.insert_document_break(BreakBefore::Page);
-                }
-                if ribbon_pill(
-                    ui,
-                    Some(RIcon::SectionBreak),
-                    None,
-                    "Section break",
-                    false,
-                    true,
-                    140.0,
-                    false,
-                )
-                .on_hover_text("Start a new section on a new page")
-                .clicked()
-                {
-                    self.insert_document_break(BreakBefore::Section);
-                }
-            });
-        });
     }
 
     fn review_ribbon(&mut self, ui: &mut egui::Ui) {
@@ -5364,6 +5314,8 @@ impl RustWordApp {
                     if ribbon_pill(ui, Some(RIcon::Cut), None, "Disconnect", false, true, 0.0, false).clicked() {
                         self.collaboration = None;
                         self.collaboration_last_sent = None;
+
+                        self.collaboration_sent_revision = None;
                     }
                 } else {
                     ui.label("No active session");
@@ -6994,20 +6946,7 @@ impl eframe::App for RustWordApp {
         };
         let cursor_move = self.cursor_move.take();
         let scroll_to_caret = std::mem::take(&mut self.scroll_document_caret);
-        let plain_text = self.document.plain_text();
-        let misspellings: Vec<_> = proofing::misspelled_ranges(&plain_text, self.proofing_language)
-            .into_iter()
-            .filter(|(start, end)| {
-                let word: String = plain_text
-                    .chars()
-                    .skip(*start)
-                    .take(end.saturating_sub(*start))
-                    .collect();
-                !self
-                    .ignored_misspellings
-                    .contains(&(self.proofing_language, word))
-            })
-            .collect();
+        let misspellings = self.proofing_ranges();
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(backdrop))
             .show(ctx, |ui| {
@@ -7195,8 +7134,8 @@ const FONT_SIZES: [f32; 14] = [
 const RIBBON_GAP: f32 = 4.0;
 const HOME_GROUPS: [f32; 5] = [136.0, 144.0, 400.0, 384.0, 92.0];
 const INSERT_GROUPS: [f32; 7] = [132.0, 84.0, 188.0, 112.0, 100.0, 412.0, 120.0];
-const DESIGN_GROUPS: [f32; 3] = [350.0, 330.0, 225.0];
-const LAYOUT_GROUPS: [f32; 3] = [324.0, 158.0, 148.0];
+const DESIGN_GROUPS: [f32; 2] = [350.0, 225.0];
+const LAYOUT_GROUPS: [f32; 2] = [324.0, 158.0];
 const VIEW_GROUPS: [f32; 3] = [334.0, 356.0, 176.0];
 const REVIEW_GROUPS: [f32; 3] = [184.0, 230.0, 150.0];
 const REFERENCES_GROUPS: [f32; 5] = [186.0, 154.0, 166.0, 162.0, 112.0];
@@ -7216,6 +7155,21 @@ const DARK_CANVAS_BACKDROP: Color32 = Color32::from_rgb(38, 42, 49);
 const LIGHT_CANVAS_GRID: Color32 = Color32::from_rgb(214, 220, 229);
 const DARK_CANVAS_GRID: Color32 = Color32::from_rgb(56, 62, 72);
 
+#[cfg(target_os = "windows")]
+fn trigger_windows_voice_typing() {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn keybd_event(vk: u8, scan: u8, flags: u32, extra_info: usize);
+    }
+    // Win+H opens Windows Voice Typing; text is delivered to the focused editor.
+    unsafe {
+        keybd_event(0x5B, 0, 0, 0);
+        keybd_event(0x48, 0, 0, 0);
+        keybd_event(0x48, 0, 2, 0);
+        keybd_event(0x5B, 0, 2, 0);
+    }
+}
+
 fn document_theme_color(theme: &str) -> [u8; 3] {
     match theme {
         "Forest" => [38, 119, 91],
@@ -7223,38 +7177,6 @@ fn document_theme_color(theme: &str) -> [u8; 3] {
         "Slate" => [72, 83, 101],
         _ => [35, 93, 171],
     }
-}
-
-fn theme_preview_button(ui: &mut egui::Ui, name: &str, color: [u8; 3], selected: bool) -> bool {
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(146.0, 28.0), egui::Sense::click());
-    paint_ribbon_button_frame(ui.painter(), rect, selected, true, response.hovered(), 5.0);
-    let accent = Color32::from_rgb(color[0], color[1], color[2]);
-    let swatch = egui::Rect::from_min_size(
-        rect.left_center() + Vec2::new(8.0, -7.0),
-        Vec2::new(26.0, 14.0),
-    );
-    ui.painter().rect_filled(swatch, 3.0, accent);
-    ui.painter().rect_filled(
-        egui::Rect::from_min_size(swatch.left_top(), Vec2::new(8.0, 14.0)),
-        3.0,
-        Color32::from_rgb(226, 232, 240),
-    );
-    ui.painter().rect_filled(
-        egui::Rect::from_min_size(
-            swatch.left_top() + Vec2::new(8.0, 0.0),
-            Vec2::new(8.0, 14.0),
-        ),
-        0.0,
-        accent,
-    );
-    ui.painter().text(
-        rect.left_center() + Vec2::new(41.0, 0.0),
-        egui::Align2::LEFT_CENTER,
-        name,
-        FontId::proportional(12.0),
-        ribbon_fg(selected, true),
-    );
-    response.clicked()
 }
 
 fn smart_punctuation(text: &str) -> String {
@@ -7390,7 +7312,6 @@ enum RIcon {
     PageNumber,
     PageSize,
     Paste,
-    SectionBreak,
     Shapes,
     SmartArt,
     Star,
@@ -8109,25 +8030,6 @@ fn paint_ribbon_icon(painter: &egui::Painter, icon: RIcon, rect: egui::Rect, col
                 blue,
             );
         }
-        RIcon::SectionBreak => {
-            rect_stroke(1.8, 2.2, 6.8, 13.8, 0.8, base, color);
-            rect_stroke(9.2, 2.2, 14.2, 13.8, 0.8, base, color);
-            dash(
-                &[
-                    (8.0, 2.4),
-                    (8.0, 3.9),
-                    (8.0, 5.3),
-                    (8.0, 6.9),
-                    (8.0, 8.3),
-                    (8.0, 9.9),
-                    (8.0, 11.3),
-                    (8.0, 12.9),
-                    (8.0, 13.8),
-                ],
-                1.7,
-                blue,
-            );
-        }
         RIcon::PageSize => {
             rect_stroke(3.4, 1.8, 12.6, 14.2, 1.0, base, color);
             line(&[(5.8, 8.0), (10.2, 8.0)], 1.45, blue);
@@ -8447,7 +8349,6 @@ mod tests {
                                 RIcon::PageNumber,
                                 RIcon::PageSize,
                                 RIcon::Paste,
-                                RIcon::SectionBreak,
                                 RIcon::Shapes,
                                 RIcon::SmartArt,
                                 RIcon::Star,
